@@ -12,6 +12,14 @@ los commits; aquí queda lo que cambió la forma de trabajar.
   `EXPSEM.txt` para «Importar tiempos». Señala los fichajes por corregir con
   un arreglo propuesto y deja fuera esos días y los que ya están en el ERP,
   para no duplicar horas. Contrastado con las exportaciones de 2026.
+  La última OT del día que se quedó abierta se cierra sola, como se hacía a
+  mano: a fin de jornada (17:00 de lunes a jueves, 13:30 el viernes,
+  ajustable) o, si el reloj dice que se fue antes o se quedó una hora larga
+  más (banco de horas, recuperación), a su salida redondeada a la media hora.
+  Festivos solo con reloj; días de ausencia, nunca. Contra las correcciones
+  manuales de 2025-2026: 73 % a la misma hora o a menos de 15 minutos.
+  «Cierres para SCPWIN» los saca a Excel para ficharlos allí a mano y que
+  SCPWIN y el ERP cuadren: SCPWIN no deja importar un fin de OT.
 - **Expediente de cliente** (fase 1, todavía sin pantalla): cuando un cliente
   retiene pagos «por la documentación», junta PO a PO lo que falta y de qué
   lado está, las facturas sin cobrar (últimos 3 años) y los avales vivos, lo

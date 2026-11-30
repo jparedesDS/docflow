@@ -70,7 +70,14 @@ HELP: dict[str, dict] = {
             "«Volcado al ERP»: abre antes SCPWIN para que baje los fichajes, pulsa Calcular, corrige en SCPWIN "
             "lo que salga en «Por corregir», recalcula y genera EXPSEM.txt. Luego, «Importar tiempos» en el ERP.",
             "Al TXT no van los días que ya están en el ERP (para no duplicar horas) ni los que tienen un fichaje "
-            "por corregir: entran en el volcado siguiente, cuando estén bien."
+            "por corregir: entran en el volcado siguiente, cuando estén bien.",
+            "Si la última OT del día se quedó sin cerrar, se cierra sola a la hora de «Cierre» (L–J y viernes); si "
+            "el reloj dice que se fue antes o que se quedó una hora larga más (banco de horas, recuperación), a su "
+            "salida redondeada a la media hora. En festivos y fines de semana, solo con el reloj; en días de "
+            "ausencia, nunca. Salen en «Cerradas solas» para revisarlas.",
+            "Para que SCPWIN cuadre con el ERP, ficha allí esos fines: «Cierres para SCPWIN» da un Excel con "
+            "operario, día, OT, operación y hora. SCPWIN no deja importarlos (su importación de producción solo "
+            "mete inicios), así que van a mano. Después, «Calcular» otra vez."
         ],
         "atajos": [
             "Las horas salen del parte de taller (imputación por OT); arriba se indica hasta qué fecha hay datos",

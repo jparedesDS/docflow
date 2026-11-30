@@ -90,13 +90,48 @@ ok(len(t) == 1 and t[0]["total"] == 0, "un trabajo de 0 minutos también sale, c
 fich = [F("15:00", False, "999001")]
 _, inc = s.emparejar(fich)
 p = s.problemas_dia(901, date(2026, 3, 3), inc, [m("07:30"), m("17:02")], GENERAL, fich)
-ok(p and p[0].tipo == "Falta el fin" and "17:02" in p[0].propuesta, "cerrar a la última salida del reloj")
+ok(p and p[0].tipo == "Falta el fin" and "17:02" in p[0].propuesta, "cita la salida del reloj")
+fich = [F("08:00", False, "999001"), F("10:00", False, "999002"), F("12:00", True, "999002")]
+_, inc = s.emparejar(fich)
 p = s.problemas_dia(901, date(2026, 3, 3), inc, [], GENERAL, fich)
-ok("17:30" in p[0].propuesta, "sin reloj: cerrar al fin del horario")
+ok("10:00" in p[0].propuesta, "si abrió otra después, dice a qué hora")
 fich = [F("08:00", False, "999001"), F("09:00", True, "999002")]
 _, inc = s.emparejar(fich)
 p = s.problemas_dia(901, date(2026, 3, 3), inc, [], GENERAL, fich)
 ok(any("999001" in x.propuesta for x in p if x.tipo == "Fin sin inicio"), "propone la OT que tenía abierta")
+
+# ── Cierre automático de la última OT del día ─────────────────────────────────
+CIERRE = dict(s.CIERRE_DEFECTO)
+MARTES, VIERNES, SABADO = date(2026, 3, 3), date(2026, 3, 6), date(2026, 3, 7)
+ok(s.hora_cierre(MARTES, CIERRE) == m("17:00") and s.hora_cierre(VIERNES, CIERRE) == m("13:30"),
+   "17:00 de lunes a jueves, 13:30 el viernes")
+ok(s.hora_cierre(SABADO, CIERRE) is None, "en fin de semana no hay hora fija")
+
+dia = [F("07:30", False, "999001"), F("11:00", True, "999001"), F("11:05", False, "999002")]
+nuevos, hechos = s.cerrar_ultima(dia, [m("07:20"), m("17:40")], m("17:00"))
+ok(hechos and hechos[0]["fin"] == m("17:00") and hechos[0]["ot"] == "999002",
+   "sale a su hora (17:40, menos de una hora más): a las 17:00")
+ok(not s.emparejar(nuevos)[1], "con el fin añadido el día queda limpio")
+_, hechos = s.cerrar_ultima(dia, [m("07:20"), m("19:02")], m("17:00"))
+ok(hechos[0]["fin"] == m("19:00"), "banco de horas / recuperación: a su salida, a la media hora")
+_, hechos = s.cerrar_ultima(dia, [m("07:20"), m("14:33")], m("17:00"))
+ok(hechos[0]["fin"] == m("14:30"), "se fue antes (intensiva): 14:33 → 14:30")
+_, hechos = s.cerrar_ultima(dia, [m("07:20"), m("11:12")], m("17:00"))
+ok(hechos[0]["fin"] == m("11:12"), "si redondear la deja antes del inicio, la salida exacta")
+_, hechos = s.cerrar_ultima(dia, [], m("17:00"))
+ok(hechos[0]["fin"] == m("17:00"), "sin reloj, a fin de jornada")
+_, hechos = s.cerrar_ultima(dia, [m("00:01"), m("23:59")], m("17:00"))
+ok(hechos[0]["fin"] == m("17:00"), "máquinas: su reloj de 00:01 a 23:59 no cuenta")
+_, hechos = s.cerrar_ultima(dia, [m("07:00"), m("13:47")], None)
+ok(hechos[0]["fin"] == m("13:30"), "sábado o festivo con reloj: a su salida")
+ok(s.cerrar_ultima(dia, [], None)[1] == [], "sábado o festivo sin reloj: no se adivina")
+
+dia = [F("08:00", False, "999001"), F("10:00", False, "999002"), F("12:00", True, "999002")]
+ok(s.cerrar_ultima(dia, [], m("17:00"))[1] == [], "si después abrió otra OT, no se adivina")
+dia = [F("08:00", False, "999001"), F("09:00", True, "999009")]
+ok(s.cerrar_ultima(dia, [], m("17:00"))[1] == [], "con otro fallo en el día, no se toca")
+dia = [F("17:30", False, "999001")]
+ok(s.cerrar_ultima(dia, [], m("17:00"))[1] == [], "abierta después del cierre: se queda para revisar")
 
 
 # ── Periodo completo ──────────────────────────────────────────────────────────
@@ -134,6 +169,36 @@ ok(s.calcular(dd, D1, D2, erp2).cambiados == [(901, "OPERARIO UNO", D1)], "avisa
 fich_op = {(901, D2): [F("08:00", False, "999001", "077"), F("10:00", True, "999001", "077")]}
 res_op = s.calcular(datos(fich_op), D2, D2, erp)
 ok(res_op.bloqueantes and not res_op.nuevos, "una operación que el ERP no tiene no va al TXT")
+
+res_c = s.calcular(dd, D1, D2, erp, CIERRE)
+ok((902, D2) not in res_c.dias_con_problemas and len(res_c.automaticos) == 1,
+   "con cierre automático, la OT abierta al final no deja el día fuera")
+ok(any(t.codigo == 902 and t.fin == m("17:00") for t in res_c.nuevos), "y va al TXT cerrada a las 17:00")
+filas_c = s.filas_cierres(res_c, dd)
+ok(len(filas_c) == 1 and filas_c[0]["Código"] == 902 and filas_c[0]["OT"] == "999001"
+   and filas_c[0]["Operación"] == "002" and filas_c[0]["Nombre operación"] == "002 TORNO"
+   and filas_c[0]["Abierta a las"] == "09:00" and filas_c[0]["Fichar FIN a las"] == "17:00",
+   f"la chuleta de cierres para SCPWIN: {filas_c}")
+with tempfile.TemporaryDirectory() as tmp:
+    xlsx = Path(tmp) / "cierres.xlsx"
+    ok(s.exportar_cierres(res_c, dd, xlsx) == 1 and xlsx.stat().st_size > 0, "los cierres salen a Excel")
+    try:
+        s.exportar_cierres(res, dd, xlsx)
+        ok(False, "sin cierres no hay Excel")
+    except ValueError:
+        pass
+
+dd_fest = datos(fich)
+dd_fest.calendarios = {(1, 2026): ["1"] * 61 + ["6"] + ["1"] * 303}   # 3 de marzo, festivo
+dd_fest.festivos = {"6"}
+res_f = s.calcular(dd_fest, D1, D2, erp, CIERRE)
+ok(not res_f.automaticos and (902, D2) in res_f.dias_con_problemas, "festivo sin reloj: no se cierra solo")
+
+dd_aus = datos(fich)
+dd_aus.agenda = {902: [(D2, D2)]}
+res_a = s.calcular(dd_aus, D1, D2, erp, CIERRE)
+ok(not res_a.automaticos and any(p.tipo == "Ficha estando ausente" for p in res_a.problemas),
+   "fichajes en un día de vacaciones o baja: a revisar, sin cerrar nada")
 
 # ── Línea del TXT ─────────────────────────────────────────────────────────────
 t = s.Tramo(901, date(2026, 11, 12), m("09:33"), m("10:07"), 1, 34, 34, "999193", "007", "OPERARIO PRUEBA")

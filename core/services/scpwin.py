@@ -45,8 +45,15 @@ logger = logging.getLogger(__name__)
 
 PREF_DATOS = "scpwin_datos"        # carpeta Datos de SCPWIN (tablas .DB)
 PREF_TIEMPOS = "scpwin_tiempos"    # carpeta Tiempos del ERP (EXPSEM.txt)
+PREF_CIERRE = "scpwin_cierre"     # {"lj": "17:00", "v": "13:00"}: fin de jornada
 NOMBRE_TXT = "EXPSEM.txt"
 FIN_LISTA = 9999                   # marca de fin en las franjas de un horario
+
+# Hora a la que se cierra sola la última OT del día si el operario no la
+# cerró: lo que hacía a mano quien llevaba el volcado (fin de jornada de lunes
+# a jueves y del viernes). Cambia con la jornada (intensiva, horas extra), por
+# eso se puede ajustar en la pestaña.
+CIERRE_DEFECTO = {"lj": "17:00", "v": "13:30"}
 
 # Gravedad de cada problema: lo que bloquea hace fallar la importación del
 # ERP entera; lo demás solo deja horas sin contar.
@@ -87,6 +94,7 @@ class Problema:
     propuesta: str
     gravedad: str = AVISO
     nombre: str = ""
+    cierre: dict | None = None  # en las «Cerrada sola»: ot, op, ini, fin, motivo
 
 
 @dataclass
@@ -95,6 +103,7 @@ class Resultado:
     hasta: date
     tramos: list[Tramo] = field(default_factory=list)
     problemas: list[Problema] = field(default_factory=list)
+    automaticos: list[Problema] = field(default_factory=list)  # OT cerradas solas
     ya_en_erp: set = field(default_factory=set)          # {(codigo, fecha)}
     cambiados: list[tuple] = field(default_factory=list)  # [(codigo, nombre, fecha)]
     descarga: datetime | None = None                     # última escritura de MarcProd
@@ -134,7 +143,8 @@ def emparejar(fichajes: list[Fichaje]) -> tuple[list[tuple], list[dict]]:
     """
     abiertos: dict[tuple, int] = {}
     trabajos, incidencias = [], []
-    for f in sorted(fichajes, key=lambda f: (f.hora, f.segundos, f.fin)):
+    # A la misma hora exacta, primero el fin: cerrar y volver a abrir.
+    for f in sorted(fichajes, key=lambda f: (f.hora, f.segundos, not f.fin)):
         k = (f.ot, f.op)
         if not f.fin:
             if k in abiertos:
@@ -150,6 +160,82 @@ def emparejar(fichajes: list[Fichaje]) -> tuple[list[tuple], list[dict]]:
     for (ot, op), h in abiertos.items():
         incidencias.append({"tipo": "sin_fin", "ot": ot, "op": op, "hora": h})
     return trabajos, incidencias
+
+
+def minutos(hhmm: str) -> int | None:
+    try:
+        h, m = str(hhmm).strip().split(":")
+        v = int(h) * 60 + int(m)
+    except (ValueError, AttributeError):
+        return None
+    return v if 0 <= v < 24 * 60 else None
+
+
+def hora_cierre(fecha: date, cierre: dict | None) -> int | None:
+    """Fin de jornada de ese día (lunes a jueves o viernes); fin de semana, ninguna.
+    Los festivos entre semana los descarta quien llama (`DatosScpwin.festivo`)."""
+    if not cierre or fecha.weekday() > 4:
+        return None
+    return minutos(cierre.get("v" if fecha.weekday() == 4 else "lj"))
+
+
+QUEDARSE = 60      # min por encima del fin de jornada para tomar la salida del reloj
+REDONDEO = 30      # la salida del reloj se redondea hacia abajo a la media hora
+
+
+def salida_reloj(presencia: list[int]) -> int | None:
+    """Última salida del reloj, si es de verdad.
+
+    Las «máquinas» (operarios ficticios de los centros de mecanizado) llevan
+    una presencia automática de 00:01 a 23:59 que no dice nada de la jornada.
+    """
+    p = sorted(presencia)
+    if len(p) < 2 or len(p) % 2:
+        return None
+    if p[0] <= 5 or p[-1] >= 23 * 60 + 55:
+        return None
+    return p[-1]
+
+
+def cerrar_ultima(fichajes: list[Fichaje], presencia: list[int],
+                  cierre: int | None) -> tuple[list[Fichaje], list[dict]]:
+    """Cierra la última OT del día si el operario no la cerró.
+
+    Es el arreglo que se hacía a mano, contrastado con sus correcciones de
+    2025-2026: el fin de jornada (`cierre`); pero si el reloj dice que se fue
+    antes, o que se quedó una hora larga más (banco de horas, recuperación),
+    su salida redondeada a la media hora. En festivos y fines de semana
+    (`cierre` None) solo con el reloj. Solo cuando esa OT es lo último que
+    fichó: si después abrió otras, a qué hora dejó la primera es cosa del
+    encargado y se queda como problema.
+    """
+    _tr, incid = emparejar(fichajes)
+    abiertas = [i for i in incid if i["tipo"] == "sin_fin"]
+    if not abiertas or any(i["tipo"] != "sin_fin" for i in incid):
+        return fichajes, []
+    salida = salida_reloj(presencia)
+    if cierre is None and salida is None:
+        return fichajes, []
+    nuevos, hechos = list(fichajes), []
+    for inc in abiertas:
+        ot, op, ini = inc["ot"], inc["op"], inc["hora"]
+        if any(f.hora > ini and (f.ot, f.op) != (ot, op) for f in fichajes):
+            continue
+        if salida is None:
+            hora, motivo = cierre, "fin de jornada"
+        elif cierre is None or salida < cierre or salida - cierre >= QUEDARSE:
+            hora = salida // REDONDEO * REDONDEO
+            if hora <= ini:
+                hora = salida
+            motivo = (f"salió del reloj a las {hm(salida)}" if cierre is None or salida < cierre
+                      else f"se quedó hasta las {hm(salida)} según el reloj")
+        else:
+            hora, motivo = cierre, "fin de jornada"
+        if hora <= ini:
+            continue
+        nuevos.append(Fichaje(hora, 0, True, ot, op))
+        hechos.append({"ot": ot, "op": op, "ini": ini, "fin": hora, "motivo": motivo})
+    return nuevos, hechos
 
 
 def ausencias(presencia: list[int]) -> list[tuple[int, int]]:
@@ -197,13 +283,15 @@ def tramos_dia(trabajos: list[tuple], presencia: list[int],
     return out
 
 
-def proponer_fin(hora_ini: int, presencia: list[int], franjas: list[tuple[int, int]]) -> str:
+def proponer_fin(hora_ini: int, presencia: list[int], franjas: list[tuple[int, int]],
+                 siguiente: int | None = None) -> str:
+    """Arreglo para una OT sin cerrar que no se cierra sola (ver `cerrar_ultima`)."""
+    if siguiente is not None:
+        return (f"después abrió otra OT a las {hm(siguiente)}: añadir el fin a la hora "
+                "en que la dejó (si no se sabe, pregunta al encargado)")
     salidas = [h for h in sorted(presencia)[1::2] if h > hora_ini]
     if salidas:
-        return f"cerrarla a las {hm(salidas[-1])} (última salida del reloj)"
-    finales = [y for _x, y in franjas if y > hora_ini]
-    if finales:
-        return f"cerrarla a las {hm(max(finales))} (fin de su horario)"
+        return f"añadir el fin; salió del reloj a las {hm(salidas[-1])}"
     return "añadir el fin a la hora que diga el encargado"
 
 
@@ -216,7 +304,10 @@ def problemas_dia(codigo: int, fecha: date, incidencias: list[dict], presencia: 
         if inc["tipo"] == "sin_fin":
             out.append(Problema(codigo, fecha, "Falta el fin",
                                 f"{que} abierta a las {hm(inc['hora'])} y nunca se cierra",
-                                proponer_fin(inc["hora"], presencia, franjas)))
+                                proponer_fin(inc["hora"], presencia, franjas,
+                                             next((f.hora for f in sorted(fichajes, key=lambda f: f.hora)
+                                                   if f.hora > inc["hora"] and (f.ot, f.op) != (inc["ot"], inc["op"])),
+                                                  None))))
         elif inc["tipo"] == "fin_sin_inicio":
             abiertos = inc["abiertos"]
             if len(abiertos) == 1:
@@ -279,12 +370,25 @@ class DatosScpwin:
     ordenes: dict               # {ot: nombre}
     operaciones: dict           # {op: nombre}
     descarga: datetime | None
+    festivos: set = field(default_factory=set)      # claves de horario «Festivos»
+    agenda: dict = field(default_factory=dict)      # {codigo: [(desde, hasta)]} ausencias
 
-    def franjas(self, codigo: int, fecha: date) -> list[tuple[int, int]]:
+    def clave(self, codigo: int, fecha: date) -> str:
         calen = self.personas.get(codigo, {}).get("calen")
         dias = self.calendarios.get((calen, fecha.year), [])
         i = fecha.timetuple().tm_yday - 1
-        return self.horarios.get(dias[i] if i < len(dias) else "", [])
+        return dias[i] if i < len(dias) else ""
+
+    def franjas(self, codigo: int, fecha: date) -> list[tuple[int, int]]:
+        return self.horarios.get(self.clave(codigo, fecha), [])
+
+    def festivo(self, codigo: int, fecha: date) -> bool:
+        """Fin de semana o festivo en el calendario del operario."""
+        return fecha.weekday() > 4 or self.clave(codigo, fecha) in self.festivos
+
+    def ausente(self, codigo: int, fecha: date) -> bool:
+        """Tiene una ausencia en la agenda de SCPWIN (vacaciones, baja…)."""
+        return any(a <= fecha <= b for a, b in self.agenda.get(codigo, []))
 
 
 def leer(carpeta: Path, desde: date, hasta: date) -> DatosScpwin:
@@ -296,7 +400,15 @@ def leer(carpeta: Path, desde: date, hasta: date) -> DatosScpwin:
                               "produccion": r["Dep"] in deps}
                 for r in t("Personal").filas()}
     th = t("Horarios")
-    horarios = {r["Clave"]: franjas_de(th.blob(r["FranjasProd"])) for r in th.filas()}
+    filas_h = list(th.filas())
+    horarios = {r["Clave"]: franjas_de(th.blob(r["FranjasProd"])) for r in filas_h}
+    festivos = {r["Clave"] for r in filas_h if "FESTIV" in (r["Nombre"] or "").upper()}
+    agenda = defaultdict(list)
+    for anyo in range(desde.year, hasta.year + 1):
+        if (carpeta / f"AG{anyo}.DB").exists():
+            for r in t(f"AG{anyo}").filas():
+                if r["Codigo"] and r["FechaDesde"]:
+                    agenda[r["Codigo"]].append((r["FechaDesde"], r["FechaHasta"] or r["FechaDesde"]))
     tc = t("DiasCale")
     calendarios = {(r["Codigo"], r["Ano"]): _str_pascal(tc.blob(r["Dias"])) for r in tc.filas()
                    if r["Ano"] and desde.year <= r["Ano"] <= hasta.year}
@@ -317,7 +429,7 @@ def leer(carpeta: Path, desde: date, hasta: date) -> DatosScpwin:
     operaciones = {r["Codigo"]: r["Nombre"] or r["Codigo"] for r in t("Operacio").filas() if r["Codigo"]}
     descarga = datetime.fromtimestamp(os.path.getmtime(tp.path))
     return DatosScpwin(personas, horarios, calendarios, dict(fichajes), dict(presencia),
-                       ordenes, operaciones, descarga)
+                       ordenes, operaciones, descarga, festivos, dict(agenda))
 
 
 # ── ERP (solo lectura) ────────────────────────────────────────────────────────
@@ -366,18 +478,39 @@ def _op_id(op: str) -> int | None:
 
 # ── Cálculo del periodo ───────────────────────────────────────────────────────
 
-def calcular(datos: DatosScpwin, desde: date, hasta: date, erp: dict | None) -> Resultado:
+def calcular(datos: DatosScpwin, desde: date, hasta: date, erp: dict | None,
+             cierre: dict | None = None) -> Resultado:
+    """`cierre` = {"lj": "17:00", "v": "13:30"} para cerrar solas las OT que
+    quedaron abiertas al final del día; None, para no tocar nada."""
     res = Resultado(desde, hasta, descarga=datos.descarga, erp=erp is not None)
     hoy = date.today()
     for (codigo, fecha), fichajes in sorted(datos.fichajes.items(), key=lambda x: (x[0][1], x[0][0])):
+        if not desde <= fecha <= hasta:
+            continue
         persona = datos.personas.get(codigo, {})
         if persona and not persona.get("produccion"):
             continue
         nombre = persona.get("nombre", "") or f"Código {codigo}"
         presencia = datos.presencia.get((codigo, fecha), [])
         franjas = datos.franjas(codigo, fecha)
+        ausente = datos.ausente(codigo, fecha)
+        cerradas = []
+        if cierre and not ausente:
+            fijo = None if datos.festivo(codigo, fecha) else hora_cierre(fecha, cierre)
+            fichajes, cerradas = cerrar_ultima(fichajes, presencia, fijo)
+        for c in cerradas:
+            res.automaticos.append(Problema(
+                codigo, fecha, "Cerrada sola",
+                f"OT {c['ot']} op. {c['op']} abierta a las {hm(c['ini'])} sin cerrar",
+                f"cerrada a las {hm(c['fin'])} ({c['motivo']}); si no fue así, corregir en SCPWIN",
+                AVISO, nombre, cierre=c))
         trabajos, incid = emparejar(fichajes)
         problemas = problemas_dia(codigo, fecha, incid, presencia, franjas, fichajes)
+        if ausente:
+            problemas.append(Problema(codigo, fecha, "Ficha estando ausente",
+                                      "tiene fichajes de OT un día con ausencia en la agenda de SCPWIN "
+                                      "(vacaciones, baja…)",
+                                      "comprobar el operario y la fecha; si trabajó, quitar la ausencia"))
         if fecha > hoy:
             problemas.append(Problema(codigo, fecha, "Fecha futura", "fichajes con fecha posterior a hoy",
                                       "corregir la fecha en SCPWIN", BLOQUEA))
@@ -402,6 +535,7 @@ def calcular(datos: DatosScpwin, desde: date, hasta: date, erp: dict | None) -> 
                 res.cambiados.append((codigo, nombre, fecha))
     # Lo que ya está en el ERP no se vuelve a exportar: sus problemas sobran.
     res.problemas = [p for p in res.problemas if (p.codigo, p.fecha) not in res.ya_en_erp]
+    res.automaticos = [p for p in res.automaticos if (p.codigo, p.fecha) not in res.ya_en_erp]
     return res
 
 
@@ -460,6 +594,37 @@ def guardar(res: Resultado, datos: DatosScpwin, carpeta: Path) -> dict:
             "horas": sum(t.neto for t in res.nuevos) / 60}
 
 
+# ── Cierres para SCPWIN ───────────────────────────────────────────────────────
+# SCPWIN no deja importar un fin de OT (su importación de producción, formato
+# TR-4000, mete siempre un inicio y solo admite OT de 4 cifras), así que los
+# cierres se teclean allí a mano. Esta lista es la chuleta para hacerlo.
+
+def filas_cierres(res: Resultado, datos: DatosScpwin) -> list[dict]:
+    filas = []
+    for p in sorted(res.automaticos, key=lambda p: (p.fecha, p.nombre)):
+        c = p.cierre or {}
+        filas.append({
+            "Fecha": p.fecha.strftime("%d-%m-%Y"), "Código": p.codigo, "Operario": p.nombre,
+            "OT": c.get("ot", ""),
+            "Operación": c.get("op", ""), "Nombre operación": str(datos.operaciones.get(c.get("op"), "")),
+            "Abierta a las": hm(c["ini"]) if "ini" in c else "",
+            "Fichar FIN a las": hm(c["fin"]) if "fin" in c else "",
+            "Por qué esa hora": c.get("motivo", ""), "Hecho en SCPWIN": "",
+        })
+    return filas
+
+
+def exportar_cierres(res: Resultado, datos: DatosScpwin, ruta) -> int:
+    """Excel con los fines de OT que hay que fichar a mano en SCPWIN."""
+    import pandas as pd
+
+    filas = filas_cierres(res, datos)
+    if not filas:
+        raise ValueError("No hay OT cerradas solas en este periodo.")
+    pd.DataFrame(filas).to_excel(ruta, index=False, engine="openpyxl")
+    return len(filas)
+
+
 # ── Punto de entrada ──────────────────────────────────────────────────────────
 
 def preparar(desde: date, hasta: date) -> tuple[Resultado, DatosScpwin]:
@@ -469,7 +634,18 @@ def preparar(desde: date, hasta: date) -> tuple[Resultado, DatosScpwin]:
         raise ParadoxError("Indica la carpeta Datos de SCPWIN (la que tiene MarcProd.DB).")
     datos = leer(carpeta, desde, hasta)
     erp = leer_erp(desde, hasta)
-    return calcular(datos, desde, hasta, erp), datos
+    return calcular(datos, desde, hasta, erp, cierre_configurado()), datos
+
+
+def cierre_configurado() -> dict:
+    guardado = preferences.get(PREF_CIERRE) or {}
+    return {k: guardado.get(k) or v for k, v in CIERRE_DEFECTO.items()}
+
+
+def guardar_cierre(lj: str, v: str) -> None:
+    if minutos(lj) is None or minutos(v) is None:
+        raise ValueError("Las horas de cierre van como hh:mm, por ejemplo 17:00.")
+    preferences.set_value(PREF_CIERRE, {"lj": lj.strip(), "v": v.strip()})
 
 
 def periodo_sugerido() -> tuple[date, date]:

@@ -4,7 +4,9 @@ Sustituye el informe que se sacaba a mano en SCPWIN. Lo que hace el usuario:
 
   1. Abrir SCPWIN para que se bajen los fichajes de los terminales.
   2. Calcular el periodo (por defecto, desde el último día importado hasta ayer).
-  3. Corregir en SCPWIN los fichajes que salen en «Por corregir» y recalcular.
+  3. Corregir en SCPWIN los fichajes que salen en «Por corregir» y fichar a
+     mano los fines de «Cerradas solas» (botón «Cierres para SCPWIN»: SCPWIN
+     no deja importarlos), y recalcular.
   4. Generar el TXT y pulsar «Importar tiempos» en el ERP.
 
 Los días con un fichaje por corregir y los que ya están en el ERP no van al TXT
@@ -29,7 +31,8 @@ logger = logging.getLogger(__name__)
 
 PROBLEMAS_COLUMNS = ["Fecha", "Operario", "Problema", "Detalle", "Arreglo propuesto"]
 LINEAS_COLUMNS = ["Fecha", "Operario", "Inicio", "Fin", "OT", "Operación", "Total", "Neto"]
-VER_PROBLEMAS, VER_LINEAS, VER_CAMBIADOS = "Por corregir", "Líneas a volcar", "Cambiados tras importar"
+VER_PROBLEMAS, VER_AUTO, VER_LINEAS, VER_CAMBIADOS = (
+    "Por corregir", "Cerradas solas", "Líneas a volcar", "Cambiados tras importar")
 
 
 def _fecha(texto: str) -> date | None:
@@ -66,12 +69,31 @@ class VolcadoPanel(ctk.CTkFrame):
         ctk.CTkLabel(bar, text="Hasta", font=theme.FONT_SMALL, text_color=theme.TEXT_SUB).pack(side="left")
         self.ent_hasta = ctk.CTkEntry(bar, width=110, placeholder_text="dd-mm-aaaa")
         self.ent_hasta.pack(side="left", padx=(theme.SPACE_1, theme.SPACE_3))
+        cierre = scpwin.cierre_configurado()
+        ctk.CTkLabel(bar, text="Cierre L–J", font=theme.FONT_SMALL, text_color=theme.TEXT_SUB).pack(side="left")
+        self.ent_lj = ctk.CTkEntry(bar, width=60)
+        self.ent_lj.insert(0, cierre["lj"])
+        self.ent_lj.pack(side="left", padx=(theme.SPACE_1, theme.SPACE_2))
+        ctk.CTkLabel(bar, text="V", font=theme.FONT_SMALL, text_color=theme.TEXT_SUB).pack(side="left")
+        self.ent_v = ctk.CTkEntry(bar, width=60)
+        self.ent_v.insert(0, cierre["v"])
+        self.ent_v.pack(side="left", padx=(theme.SPACE_1, theme.SPACE_3))
+        ui.tooltip(self.ent_lj, "Fin de jornada: a esta hora se cierra sola la última OT del día si el operario "
+                                "no la cerró. Si el reloj dice que se fue antes o que se quedó una hora larga "
+                                "más (banco de horas), se usa su salida redondeada a la media hora.")
         self.btn_calc = ui.button(bar, "Calcular", "outline", size="sm", width=100, command=self._calcular)
         self.btn_calc.pack(side="left")
         self.btn_gen = ui.button(bar, "⤓  Generar EXPSEM.txt", "primary", size="sm", width=180,
                                  command=self._generar)
         self.btn_gen.pack(side="right")
         self.btn_gen.configure(state="disabled")
+        self.btn_cierres = ui.button(bar, "⤓  Cierres para SCPWIN", "outline", size="sm", width=170,
+                                     command=self._exportar_cierres)
+        self.btn_cierres.pack(side="right", padx=(0, theme.SPACE_2))
+        self.btn_cierres.configure(state="disabled")
+        ui.tooltip(self.btn_cierres, "Excel con las OT que se han cerrado solas: operario, día, OT, "
+                                     "operación y la hora del fin, para ficharlas en SCPWIN y que cuadre "
+                                     "con el ERP. Después, «Calcular» otra vez.")
 
         self.lbl_estado = ctk.CTkLabel(self, text="", font=theme.FONT_SMALL, text_color=theme.TEXT_MUTED,
                                        anchor="w", justify="left", wraplength=900)
@@ -79,7 +101,7 @@ class VolcadoPanel(ctk.CTkFrame):
         self.stats = ctk.CTkFrame(self, fg_color="transparent")
         self.stats.pack(fill="x")
 
-        self.selector = ctk.CTkSegmentedButton(self, values=[VER_PROBLEMAS, VER_LINEAS, VER_CAMBIADOS],
+        self.selector = ctk.CTkSegmentedButton(self, values=[VER_PROBLEMAS, VER_AUTO, VER_LINEAS, VER_CAMBIADOS],
                                                command=lambda _v: self._llenar())
         self.selector.set(VER_PROBLEMAS)
         self.selector.pack(anchor="w", pady=(theme.SPACE_2, theme.SPACE_1))
@@ -134,9 +156,15 @@ class VolcadoPanel(ctk.CTkFrame):
         if not desde or not hasta or desde > hasta:
             self._estado("✗  Pon las fechas como dd-mm-aaaa, la primera antes que la segunda.", theme.RED)
             return
+        try:
+            scpwin.guardar_cierre(self.ent_lj.get(), self.ent_v.get())
+        except ValueError as exc:
+            self._estado(f"✗  {exc}", theme.RED)
+            return
         self._ocupado = True
         self.btn_calc.configure(state="disabled")
         self.btn_gen.configure(state="disabled")
+        self.btn_cierres.configure(state="disabled")
         self._estado("⏳  Leyendo SCPWIN y el ERP…")
 
         def worker():
@@ -178,11 +206,13 @@ class VolcadoPanel(ctk.CTkFrame):
             (len(nuevos), "Líneas a volcar", theme.ACCENT, f"{horas:.1f} h netas".replace(".", ",")),
             (len(res.problemas), "Por corregir", theme.RED if res.problemas else theme.GREEN,
              f"{pendientes} día(s) de operario fuera del TXT"),
+            (len(res.automaticos), "Cerradas solas", theme.BLUE, "a fin de jornada; revísalas"),
             (len(res.ya_en_erp), "Ya en el ERP", theme.TEXT_SUB, "días de operario, no se repiten"),
             (len(res.cambiados), "Cambiados tras importar", theme.AMBER if res.cambiados else theme.TEXT_SUB,
              "revisar a mano"),
         ], pady=(theme.SPACE_2, 0))
         self.btn_gen.configure(state="normal" if (nuevos and res.erp) else "disabled")
+        self.btn_cierres.configure(state="normal" if res.automaticos else "disabled")
         self.selector.set(VER_PROBLEMAS if res.problemas else VER_LINEAS)
         self._llenar()
 
@@ -208,10 +238,31 @@ class VolcadoPanel(ctk.CTkFrame):
                                            "comparar con el ERP; no se vuelve a volcar solo"],
                                    iid=str(i), tags=("aviso",))
         else:
-            for i, p in enumerate(sorted(res.problemas, key=lambda p: (p.fecha, p.nombre))):
+            lista = res.automaticos if ver == VER_AUTO else res.problemas
+            for i, p in enumerate(sorted(lista, key=lambda p: (p.fecha, p.nombre))):
                 self.table.add_row(values=[p.fecha.strftime("%d-%m-%Y"), p.nombre, p.tipo, p.detalle,
                                            p.propuesta], iid=str(i), tags=(p.gravedad,))
         self.after(60, self.table.autofit_columns)
+
+    # ── Cierres para SCPWIN ───────────────────────────────────────────────────
+
+    def _exportar_cierres(self) -> None:
+        res, datos = self._res, self._datos
+        if not res or not datos or not res.automaticos:
+            return
+        ruta = filedialog.asksaveasfilename(
+            parent=self, title="Cierres para fichar en SCPWIN", defaultextension=".xlsx",
+            initialfile=f"cierres SCPWIN {res.desde:%y%m%d} {res.hasta:%y%m%d}.xlsx",
+            filetypes=[("Excel", "*.xlsx")])
+        if not ruta:
+            return
+        try:
+            n = scpwin.exportar_cierres(res, datos, ruta)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Cierres para SCPWIN", f"No se pudo exportar:\n{exc}", parent=self)
+            return
+        ui.toast(self, "Cierres para SCPWIN",
+                 f"{n} fin(es) de OT para fichar en SCPWIN. Luego, «Calcular» otra vez.", kind="success")
 
     # ── Generar ───────────────────────────────────────────────────────────────
 
@@ -224,8 +275,12 @@ class VolcadoPanel(ctk.CTkFrame):
             messagebox.showwarning("Volcado", "Indica primero la carpeta Tiempos del ERP.", parent=self)
             return
         aviso = ""
+        if res.automaticos:
+            aviso += (f"\n\n{len(res.automaticos)} OT sin cerrar se han cerrado solas a fin de jornada "
+                      "y en SCPWIN siguen abiertas: fíchalas allí con «Cierres para SCPWIN» "
+                      "para que cuadre.")
         if res.problemas:
-            aviso = (f"\n\nQuedan {len(res.problemas)} fichaje(s) por corregir: esos "
+            aviso += (f"\n\nQuedan {len(res.problemas)} fichaje(s) por corregir: esos "
                      f"{len(res.dias_con_problemas)} día(s) de operario NO van en el TXT. "
                      "Se volcarán cuando se corrijan en SCPWIN.")
         if not ui.confirm(self, "Generar EXPSEM.txt",
