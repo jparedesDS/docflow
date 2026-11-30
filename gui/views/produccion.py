@@ -6,6 +6,8 @@
   · «Horas»: horas imputadas por pedido y por operación. Ojo, la imputación se
     hace por OT y una OT cubre varios equipos: el reparto lo resuelve el
     servicio, aquí solo se pinta.
+  · «Volcado al ERP»: genera desde SCPWIN el TXT de horas que importa el ERP
+    (ver `produccion_volcado.py`).
 """
 
 import logging
@@ -25,7 +27,7 @@ logger = logging.getLogger(__name__)
 TALLER_COLUMNS = ["Pedido", "Cliente", "Equipo", "Taller", "Montaje", "Prevista", "Retraso", "Observaciones"]
 HORAS_COLUMNS = ["Pedido", "Horas", "OTs", "Apuntes", "Última imputación"]
 
-TAB_TALLER, TAB_HORAS = "En taller", "Horas de taller"
+TAB_TALLER, TAB_HORAS, TAB_VOLCADO = "En taller", "Horas de taller", "Volcado al ERP"
 
 
 def _fmt(d) -> str:
@@ -68,6 +70,10 @@ class ProduccionView(ctk.CTkFrame):
         self.tabs.pack(fill="both", expand=True, padx=theme.SPACE_6, pady=(0, theme.SPACE_5))
         tab_t = self.tabs.add(TAB_TALLER)
         tab_h = self.tabs.add(TAB_HORAS)
+        tab_v = self.tabs.add(TAB_VOLCADO)
+        from gui.views.produccion_volcado import VolcadoPanel
+        self.volcado = VolcadoPanel(tab_v)
+        self.volcado.pack(fill="both", expand=True)
 
         bar = ctk.CTkFrame(tab_t, fg_color="transparent")
         bar.pack(fill="x", pady=(theme.SPACE_2, 0))
@@ -151,6 +157,8 @@ class ProduccionView(ctk.CTkFrame):
     def _kpis(self) -> None:
         for w in self.kpi_row.winfo_children():
             w.destroy()
+        if self.tabs.get() == TAB_VOLCADO:
+            return  # la pestaña lleva sus propias cifras
         if self.tabs.get() == TAB_HORAS:
             h = self._horas
             n_ped = len(h.get("por_pedido", []))

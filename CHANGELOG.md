@@ -5,6 +5,13 @@ los commits; aquí queda lo que cambió la forma de trabajar.
 
 ## Octubre y noviembre 2026
 
+- **Volcado de horas al ERP** (Producción ▸ Volcado al ERP): sustituye el
+  informe que se sacaba a mano en SCPWIN. Lee sus fichajes (Paradox, solo
+  lectura), calcula las líneas como SCPWIN —cortes por la salida del reloj,
+  OT simultáneas repartidas, horas netas por las franjas del horario— y deja
+  `EXPSEM.txt` para «Importar tiempos». Señala los fichajes por corregir con
+  un arreglo propuesto y deja fuera esos días y los que ya están en el ERP,
+  para no duplicar horas. Contrastado con las exportaciones de 2026.
 - **Expediente de cliente** (fase 1, todavía sin pantalla): cuando un cliente
   retiene pagos «por la documentación», junta PO a PO lo que falta y de qué
   lado está, las facturas sin cobrar (últimos 3 años) y los avales vivos, lo

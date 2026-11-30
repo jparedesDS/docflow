@@ -66,7 +66,11 @@ HELP: dict[str, dict] = {
             "«En taller»: pedidos abiertos con su % de taller y montaje; los retrasados, arriba y en rojo.",
             "Los pedidos que arrastran más de año y medio quedaron sin cerrar en el ERP: se ocultan salvo que marques la casilla.",
             "«Horas de taller»: en qué operaciones se van las horas y cuántas lleva cada pedido.",
-            "Doble clic en un pedido lo abre en Pedidos."
+            "Doble clic en un pedido lo abre en Pedidos.",
+            "«Volcado al ERP»: abre antes SCPWIN para que baje los fichajes, pulsa Calcular, corrige en SCPWIN "
+            "lo que salga en «Por corregir», recalcula y genera EXPSEM.txt. Luego, «Importar tiempos» en el ERP.",
+            "Al TXT no van los días que ya están en el ERP (para no duplicar horas) ni los que tienen un fichaje "
+            "por corregir: entran en el volcado siguiente, cuando estén bien."
         ],
         "atajos": [
             "Las horas salen del parte de taller (imputación por OT); arriba se indica hasta qué fecha hay datos",
