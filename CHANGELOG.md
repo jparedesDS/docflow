@@ -5,6 +5,36 @@ los commits; aquí queda lo que cambió la forma de trabajar.
 
 ## Octubre y noviembre 2026
 
+- **Volcado de horas al ERP** (Producción ▸ Volcado al ERP): sustituye el
+  informe que se sacaba a mano en SCPWIN. Lee sus fichajes (Paradox, solo
+  lectura), calcula las líneas como SCPWIN —cortes por la salida del reloj,
+  OT simultáneas repartidas, horas netas por las franjas del horario— y deja
+  `EXPSEM.txt` para «Importar tiempos». Señala los fichajes por corregir con
+  un arreglo propuesto y deja fuera esos días y los que ya están en el ERP,
+  para no duplicar horas. Contrastado con las exportaciones de 2026.
+  La última OT del día que se quedó abierta se cierra sola, como se hacía a
+  mano: a fin de jornada (17:00 de lunes a jueves, 13:30 el viernes,
+  ajustable) o, si el reloj dice que se fue antes o se quedó una hora larga
+  más (banco de horas, recuperación), a su salida redondeada a la media hora.
+  Festivos solo con reloj; días de ausencia, nunca. Contra las correcciones
+  manuales de 2025-2026: 73 % a la misma hora o a menos de 15 minutos.
+  «Cierres para SCPWIN» los saca a Excel para ficharlos allí a mano y que
+  SCPWIN y el ERP cuadren: SCPWIN no deja importar un fin de OT.
+  Verificado contra todo lo importado a mano en 2026 (deshaciendo sus
+  correcciones en SCPWIN): con los horarios de entonces, los días
+  sin cierre automático salen idénticos (98 %), y DocFlow pide corregir justo los
+  días que se corrigieron a mano. De ahí salieron cuatro reglas de SCPWIN: el reloj no
+  cuenta tras la última salida, un inicio de OT cuenta como vuelta de comer,
+  un doble toque del reloj es uno solo, y las máquinas no se cierran solas.
+  Avisa también de OT inexistentes y de dos OT abiertas a la vez.
+  En diciembre pasa a ser automático (cero intervención): DocFlow arregla en
+  su cálculo, sin tocar SCPWIN, lo que se corregía a mano —OT y
+  operación intercambiadas, OT mal tecleada, operación inexistente, OT
+  olvidada al abrir otra, fin sin inicio, inicio repetido— y cierra las
+  máquinas cuando se va el taller (mediana de la salida del reloj de
+  producción). Lo dudoso que queda (unos 17 trozos en 2026) no va al TXT,
+  solo ese trozo. Contra lo mandado a mano en 2026: 1.453 días idénticos
+  y 268 a menos de 15 minutos con las mismas OT; +76 h sobre 9.066 (0,8 %).
 - **Expediente de cliente** (fase 1, todavía sin pantalla): cuando un cliente
   retiene pagos «por la documentación», junta PO a PO lo que falta y de qué
   lado está, las facturas sin cobrar (últimos 3 años) y los avales vivos, lo

@@ -14,11 +14,17 @@ hace cada capa y las reglas que no se pueden saltar.
 | Compras a proveedor | ERP, esquema de compras | `purchases.py` · `vpr.py` |
 | Devoluciones del cliente | Correo (IMAP) + portal | `transmittal.py` · `portal_downloads.py` |
 | Documentos archivados | Carpeta de red del pedido | `dev_folders.py` |
+| Fichajes de taller (OT y presencia) | SCPWIN, tablas Paradox | `scpwin.py` · `utils/paradox.py` |
 
 El ERP se lee **siempre en solo lectura**: la conexión se abre con
 `readonly=True` y no hay una sola sentencia de escritura en el proyecto. Si el
 ERP no responde, cada servicio devuelve vacío y la app sigue funcionando con los
 Excel de `data/`.
+
+SCPWIN, igual: sus tablas se cargan enteras en memoria y no se abren nunca
+para escritura. Las horas llegan al ERP como antes, por su botón «Importar
+tiempos»: DocFlow solo deja el `EXPSEM.txt` (sin pisar uno pendiente) y no
+vuelve a exportar un día de un operario que ya tiene horas en el ERP.
 
 ## Las capas
 

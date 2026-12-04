@@ -66,7 +66,24 @@ HELP: dict[str, dict] = {
             "«En taller»: pedidos abiertos con su % de taller y montaje; los retrasados, arriba y en rojo.",
             "Los pedidos que arrastran más de año y medio quedaron sin cerrar en el ERP: se ocultan salvo que marques la casilla.",
             "«Horas de taller»: en qué operaciones se van las horas y cuántas lleva cada pedido.",
-            "Doble clic en un pedido lo abre en Pedidos."
+            "Doble clic en un pedido lo abre en Pedidos.",
+            "«Volcado al ERP»: pulsa Calcular y luego «Generar EXPSEM.txt»; después, «Importar tiempos» en el "
+            "ERP. No hace falta corregir nada en SCPWIN.",
+            "DocFlow arregla solo los fichajes mal hechos, como se hacía a mano (sin tocar SCPWIN): OT y operación "
+            "intercambiadas, OT mal tecleada, operación que no existe, una OT que se dejó abierta al empezar otra "
+            "(se cierra a esa hora), un fin sin inicio o un inicio repetido. Salen en «Arreglado solo».",
+            "La última OT del día sin cerrar se cierra a la hora de «Cierre» (L–J y viernes), o a la salida del "
+            "reloj si se fue antes o se quedó una hora larga más, redondeada a la media hora. Las máquinas "
+            "(1079–1088) no fichan en el reloj: se cierran cuando se va el taller ese día (la salida habitual "
+            "del personal de producción), y su horario ya descuenta el bocadillo y la comida.",
+            "Lo que no tiene un arreglo seguro (una OT que no se parece a ninguna, un festivo sin reloj…) sale "
+            "en «Dudosos» y ese trozo no va al TXT; el resto del día sí. Si alguien lo corrige en SCPWIN, entra "
+            "en el volcado siguiente, sin repetir lo que ya está en el ERP.",
+            "En azul, dos OT abiertas a la vez: va al TXT repartido, como lo exporta SCPWIN.",
+            "Tras la última salida del reloj no se cuenta tiempo, y quien abre una OT al volver de comer sin "
+            "fichar la entrada cuenta desde ese inicio, igual que SCPWIN.",
+            "«Cierres para SCPWIN» (opcional) saca a Excel las OT cerradas solas, por si se quiere que SCPWIN "
+            "cuadre con el ERP fichándolas allí a mano."
         ],
         "atajos": [
             "Las horas salen del parte de taller (imputación por OT); arriba se indica hasta qué fecha hay datos",
