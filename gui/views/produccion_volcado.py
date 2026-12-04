@@ -2,15 +2,13 @@
 
 Sustituye el informe que se sacaba a mano en SCPWIN. Lo que hace el usuario:
 
-  1. Abrir SCPWIN para que se bajen los fichajes de los terminales.
-  2. Calcular el periodo (por defecto, desde el último día importado hasta ayer).
-  3. Corregir en SCPWIN los fichajes que salen en «Por corregir» y fichar a
-     mano los fines de «Cerradas solas» (botón «Cierres para SCPWIN»: SCPWIN
-     no deja importarlos), y recalcular.
-  4. Generar el TXT y pulsar «Importar tiempos» en el ERP.
+  1. Calcular el periodo (por defecto, desde el último día importado hasta ayer).
+  2. Generar el TXT y pulsar «Importar tiempos» en el ERP.
 
-Los días con un fichaje por corregir y los que ya están en el ERP no van al TXT
-(ver `core.services.scpwin`).
+DocFlow arregla solo los fichajes mal hechos, como se hacía a mano, sin tocar
+SCPWIN («Arreglado solo»). Lo que no tiene un arreglo seguro («Dudosos») no va
+al TXT, solo ese trozo; si alguien lo corrige en SCPWIN, entra en el volcado
+siguiente (ver `core.services.scpwin`).
 """
 
 import logging
@@ -32,7 +30,7 @@ logger = logging.getLogger(__name__)
 PROBLEMAS_COLUMNS = ["Fecha", "Operario", "Problema", "Detalle", "Arreglo propuesto"]
 LINEAS_COLUMNS = ["Fecha", "Operario", "Inicio", "Fin", "OT", "Operación", "Total", "Neto"]
 VER_PROBLEMAS, VER_AUTO, VER_LINEAS, VER_CAMBIADOS = (
-    "Por corregir", "Cerradas solas", "Líneas a volcar", "Cambiados tras importar")
+    "Dudosos", "Arreglado solo", "Líneas a volcar", "Cambiados tras importar")
 
 
 def _fecha(texto: str) -> date | None:
@@ -190,6 +188,7 @@ class VolcadoPanel(ctk.CTkFrame):
         nuevos = res.nuevos
         horas = sum(t.neto for t in nuevos) / 60
         pendientes = len(res.dias_con_problemas)
+        revisar = len(res.problemas) - len(res.por_corregir)
         partes = []
         if res.descarga:
             partes.append(f"Fichajes bajados de los terminales el {res.descarga:%d-%m-%Y %H:%M} "
@@ -204,9 +203,11 @@ class VolcadoPanel(ctk.CTkFrame):
             w.destroy()
         ui.stat_strip(self.stats, [
             (len(nuevos), "Líneas a volcar", theme.ACCENT, f"{horas:.1f} h netas".replace(".", ",")),
-            (len(res.problemas), "Por corregir", theme.RED if res.problemas else theme.GREEN,
-             f"{pendientes} día(s) de operario fuera del TXT"),
-            (len(res.automaticos), "Cerradas solas", theme.BLUE, "a fin de jornada; revísalas"),
+            (len(res.por_corregir), "Dudosos", theme.AMBER if res.por_corregir else theme.GREEN,
+             ("ese trozo no va al TXT" if res.automatico else "esos días no van al TXT")
+             + (f"; {pendientes} día(s) enteros fuera" if pendientes and res.automatico else "")
+             + (f"; {revisar} a revisar (en azul, sí van)" if revisar else "")),
+            (len(res.automaticos), "Arreglado solo", theme.BLUE, "como se hacía a mano; no hay que tocar nada"),
             (len(res.ya_en_erp), "Ya en el ERP", theme.TEXT_SUB, "días de operario, no se repiten"),
             (len(res.cambiados), "Cambiados tras importar", theme.AMBER if res.cambiados else theme.TEXT_SUB,
              "revisar a mano"),
@@ -224,6 +225,8 @@ class VolcadoPanel(ctk.CTkFrame):
         self.table.pack(fill="both", expand=True)
         self.table.tree.tag_configure("bloquea", foreground=theme.RED)
         self.table.tree.tag_configure("aviso", foreground=theme.AMBER)
+        self.table.tree.tag_configure("revisar", foreground=theme.BLUE)
+        self.table.tree.tag_configure(scpwin.TROZO, foreground=theme.AMBER)
         if not res:
             return
         if ver == VER_LINEAS:
@@ -276,13 +279,13 @@ class VolcadoPanel(ctk.CTkFrame):
             return
         aviso = ""
         if res.automaticos:
-            aviso += (f"\n\n{len(res.automaticos)} OT sin cerrar se han cerrado solas a fin de jornada "
-                      "y en SCPWIN siguen abiertas: fíchalas allí con «Cierres para SCPWIN» "
-                      "para que cuadre.")
-        if res.problemas:
-            aviso += (f"\n\nQuedan {len(res.problemas)} fichaje(s) por corregir: esos "
-                     f"{len(res.dias_con_problemas)} día(s) de operario NO van en el TXT. "
-                     "Se volcarán cuando se corrijan en SCPWIN.")
+            aviso += (f"\n\nDocFlow ha arreglado solo {len(res.automaticos)} fichaje(s) mal hechos "
+                      "(en SCPWIN siguen como estaban).")
+        if res.por_corregir:
+            aviso += (f"\n\n{len(res.por_corregir)} trozo(s) dudoso(s) NO van en el TXT"
+                      + (f" ({len(res.dias_con_problemas)} día(s) de operario enteros)"
+                         if res.dias_con_problemas else "")
+                      + ". Si alguien los corrige en SCPWIN, entrarán en el volcado siguiente.")
         if not ui.confirm(self, "Generar EXPSEM.txt",
                           f"Se van a dejar {len(res.nuevos)} líneas en\n{carpeta / scpwin.NOMBRE_TXT}{aviso}"
                           "\n\n¿Seguir?"):

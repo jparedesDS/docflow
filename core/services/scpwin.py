@@ -15,7 +15,9 @@ Cómo calcula SCPWIN cada línea, comprobado contra sus exportaciones de 2026
 
   1. Cada inicio se empareja con el siguiente fin de la misma OT y operación.
   2. El tramo se corta por los huecos de presencia: si el operario ficha la
-     salida a comer, sale un tramo antes y otro después.
+     salida a comer, sale un tramo antes y otro después. El hueco acaba en la
+     siguiente entrada del reloj o en el siguiente inicio de OT, lo que llegue
+     antes; y un fichaje de reloj repetido (dos toques seguidos) cuenta uno.
   3. Si hay varias OT abiertas a la vez, el tiempo se reparte entre ellas
      (columna 6 = cuántas había) y los minutos sobrantes van a las primeras.
   4. Las horas netas son las que caen dentro de las franjas de producción del
@@ -58,6 +60,14 @@ CIERRE_DEFECTO = {"lj": "17:00", "v": "13:30"}
 # Gravedad de cada problema: lo que bloquea hace fallar la importación del
 # ERP entera; lo demás solo deja horas sin contar.
 BLOQUEA, AVISO = "bloquea", "aviso"
+# Lo que se enseña para revisar pero no saca el día del TXT: a veces es
+# correcto (dos OT a la vez de verdad) y SCPWIN lo exporta tal cual.
+REVISAR = "revisar"
+# Lo que en automático no tiene arreglo seguro: ese trozo no va al TXT, el
+# resto del día sí.
+TROZO = "trozo"
+
+REPETIDO_RELOJ = 60   # s: dos fichajes de reloj más juntos son un toque doble
 
 
 # ── Modelo ────────────────────────────────────────────────────────────────────
@@ -108,10 +118,18 @@ class Resultado:
     cambiados: list[tuple] = field(default_factory=list)  # [(codigo, nombre, fecha)]
     descarga: datetime | None = None                     # última escritura de MarcProd
     erp: bool = False                                    # se pudo consultar el ERP
+    automatico: bool = False                             # con arreglos y cierres automáticos
+    erp_tramos: dict = field(default_factory=dict)       # {(codigo, fecha): [(ini, fin)]} importados
 
     @property
     def dias_con_problemas(self) -> set:
-        return {(p.codigo, p.fecha) for p in self.problemas}
+        """Los días que no van al TXT hasta corregirlos (lo «a revisar» sí va, y de
+        un día con un trozo dudoso va el resto)."""
+        return {(p.codigo, p.fecha) for p in self.problemas if p.gravedad not in (REVISAR, TROZO)}
+
+    @property
+    def por_corregir(self) -> list[Problema]:
+        return [p for p in self.problemas if p.gravedad != REVISAR]
 
     @property
     def nuevos(self) -> list[Tramo]:
@@ -121,12 +139,36 @@ class Resultado:
         medias, al corregirlo ya figuraría como importado y lo que faltaba no
         llegaría nunca al ERP.
         """
-        fuera = self.ya_en_erp | self.dias_con_problemas
-        return [t for t in self.tramos if (t.codigo, t.fecha) not in fuera]
+        fuera = self.dias_con_problemas
+        out = []
+        for t in self.tramos:
+            k = (t.codigo, t.fecha)
+            if k in fuera:
+                continue
+            if k in self.ya_en_erp:
+                # En automático, de un día ya importado solo va lo que no pisa nada
+                # de lo que hay: el trozo dudoso que alguien ha corregido después.
+                if not self.automatico or any(_pisa(t.ini, t.fin, a, b) for a, b in self.erp_tramos.get(k, [])):
+                    continue
+            out.append(t)
+        return out
 
     @property
     def bloqueantes(self) -> list[Problema]:
         return [p for p in self.problemas if p.gravedad == BLOQUEA]
+
+
+def _pisa(a1: int, b1: int, a2, b2) -> bool:
+    """¿Se tocan los dos tramos (también si uno es de cero minutos dentro del otro)?"""
+    if a2 is None or b2 is None:
+        return True
+    if (a1, b1) == (a2, b2):
+        return True
+    if a1 == b1:
+        return a2 < a1 < b2
+    if a2 == b2:
+        return a1 < a2 < b1
+    return min(b1, b2) > max(a1, a2)
 
 
 def hm(minutos: int) -> str:
@@ -179,26 +221,27 @@ def hora_cierre(fecha: date, cierre: dict | None) -> int | None:
     return minutos(cierre.get("v" if fecha.weekday() == 4 else "lj"))
 
 
+DIAS_RECIENTES = 120   # días hacia atrás para saber qué OT y operación suele fichar cada uno
 QUEDARSE = 60      # min por encima del fin de jornada para tomar la salida del reloj
 REDONDEO = 30      # la salida del reloj se redondea hacia abajo a la media hora
 
 
-def salida_reloj(presencia: list[int]) -> int | None:
-    """Última salida del reloj, si es de verdad.
+def es_maquina(presencia: list[int]) -> bool:
+    """Las «máquinas» (operarios ficticios de los centros de mecanizado) llevan
+    una presencia generada de 00:01 a 23:59 que no dice nada de la jornada."""
+    return bool(presencia) and (min(presencia) <= 5 or max(presencia) >= 23 * 60 + 55)
 
-    Las «máquinas» (operarios ficticios de los centros de mecanizado) llevan
-    una presencia automática de 00:01 a 23:59 que no dice nada de la jornada.
-    """
+
+def salida_reloj(presencia: list[int]) -> int | None:
+    """Última salida del reloj, si es de verdad (no la de una máquina)."""
     p = sorted(presencia)
-    if len(p) < 2 or len(p) % 2:
-        return None
-    if p[0] <= 5 or p[-1] >= 23 * 60 + 55:
+    if len(p) < 2 or len(p) % 2 or es_maquina(p):
         return None
     return p[-1]
 
 
 def cerrar_ultima(fichajes: list[Fichaje], presencia: list[int],
-                  cierre: int | None) -> tuple[list[Fichaje], list[dict]]:
+                  cierre: int | None, maquina: bool = False) -> tuple[list[Fichaje], list[dict]]:
     """Cierra la última OT del día si el operario no la cerró.
 
     Es el arreglo que se hacía a mano, contrastado con sus correcciones de
@@ -208,10 +251,15 @@ def cerrar_ultima(fichajes: list[Fichaje], presencia: list[int],
     (`cierre` None) solo con el reloj. Solo cuando esa OT es lo último que
     fichó: si después abrió otras, a qué hora dejó la primera es cosa del
     encargado y se queda como problema.
+
+    Las máquinas no tienen reloj de verdad: con `maquina`, `presencia` es la
+    entrada y la salida habituales del taller ese día (`salidas_taller`), que
+    es como se cerraban a mano (17:00, 14:30 en intensiva, 19:00 con banco de
+    horas…). Su horario ya descuenta el bocadillo y la comida.
     """
     _tr, incid = emparejar(fichajes)
     abiertas = [i for i in incid if i["tipo"] == "sin_fin"]
-    if not abiertas or any(i["tipo"] != "sin_fin" for i in incid):
+    if not abiertas or any(i["tipo"] != "sin_fin" for i in incid) or es_maquina(presencia):
         return fichajes, []
     salida = salida_reloj(presencia)
     if cierre is None and salida is None:
@@ -231,6 +279,11 @@ def cerrar_ultima(fichajes: list[Fichaje], presencia: list[int],
                       else f"se quedó hasta las {hm(salida)} según el reloj")
         else:
             hora, motivo = cierre, "fin de jornada"
+        if hora <= ini and salida is not None and salida > ini:
+            hora = salida     # la abrió pasado el fin de jornada: hasta que se fue
+            motivo = f"la abrió después del fin de jornada; salió a las {hm(salida)}"
+        if maquina and salida is not None:
+            motivo = f"máquina: cuando se fue el taller (salida habitual del reloj, {hm(salida)})"
         if hora <= ini:
             continue
         nuevos.append(Fichaje(hora, 0, True, ot, op))
@@ -238,10 +291,33 @@ def cerrar_ultima(fichajes: list[Fichaje], presencia: list[int],
     return nuevos, hechos
 
 
-def ausencias(presencia: list[int]) -> list[tuple[int, int]]:
-    """Huecos entre una salida y la siguiente entrada del reloj de presencia."""
+def ausencias(presencia: list[int], inicios=()) -> list[tuple[int, int]]:
+    """Huecos entre una salida del reloj y la vuelta.
+
+    La vuelta es la siguiente entrada o, si llega antes, el siguiente inicio de
+    OT: así lo cuenta SCPWIN (quien abre una OT está trabajando aunque no haya
+    fichado la entrada al volver de comer).
+    """
     p = sorted(presencia)
-    return [(p[i], p[i + 1]) for i in range(1, len(p) - 1, 2)]
+    out = []
+    for i in range(1, len(p) - 1, 2):
+        vuelta = min([p[i + 1]] + [h for h in inicios if h > p[i]])
+        out.append((p[i], vuelta))
+    # Tras la última salida tampoco cuenta (salvo que abra otra OT): un fin de
+    # OT puesto a las 17:00 a quien se fue a las 16:34 da una línea hasta 16:34.
+    if p and len(p) % 2 == 0:
+        out.append((p[-1], min([24 * 60] + [h for h in inicios if h > p[-1]])))
+    return out
+
+
+def limpiar_reloj(segundos: list[int]) -> list[int]:
+    """Minutos del reloj sin los toques dobles (a menos de `REPETIDO_RELOJ` s)."""
+    out = []
+    for x in sorted(segundos):
+        if out and x - out[-1] < REPETIDO_RELOJ:
+            continue
+        out.append(x)
+    return [x // 60 for x in out]
 
 
 def repartir(total: int, n: int, i: int) -> int:
@@ -253,7 +329,7 @@ def tramos_dia(trabajos: list[tuple], presencia: list[int],
     """Líneas de un operario en un día, como las saca SCPWIN."""
     if not trabajos:
         return []
-    huecos = ausencias(presencia)
+    huecos = ausencias(presencia, sorted({t[2] for t in trabajos}))
     bordes = {t for tr in trabajos for t in tr[2:]}
     cortes = sorted(bordes | {t for h in huecos for t in h})
     piezas: list[list] = []
@@ -289,6 +365,8 @@ def proponer_fin(hora_ini: int, presencia: list[int], franjas: list[tuple[int, i
     if siguiente is not None:
         return (f"después abrió otra OT a las {hm(siguiente)}: añadir el fin a la hora "
                 "en que la dejó (si no se sabe, pregunta al encargado)")
+    if es_maquina(presencia):
+        return "es una máquina: añadir el fin a la hora a la que paró (pregunta a su operario)"
     salidas = [h for h in sorted(presencia)[1::2] if h > hora_ini]
     if salidas:
         return f"añadir el fin; salió del reloj a las {hm(salidas[-1])}"
@@ -325,6 +403,215 @@ def problemas_dia(codigo: int, fecha: date, incidencias: list[dict], presencia: 
                                 f"(ya estaba abierta desde las {hm(inc['desde'])})",
                                 "borrar el inicio que sobra"))
     return out
+
+
+def solapes(trabajos: list[tuple]) -> list[tuple[tuple, tuple]]:
+    """Pares de trabajos (ot, op, ini, fin) distintos abiertos a la vez algún minuto."""
+    out = []
+    ts = sorted(trabajos, key=lambda t: (t[2], t[3]))
+    for i, a in enumerate(ts):
+        for b in ts[i + 1:]:
+            if b[2] >= a[3]:
+                break
+            if (a[0], a[1]) != (b[0], b[1]) and min(a[3], b[3]) > max(a[2], b[2]):
+                out.append((a, b))
+    return out
+
+
+def _distancia_1(a: str, b: str) -> bool:
+    """¿Se pasa de una a otra cambiando, quitando o poniendo una sola cifra?"""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    corta, larga = sorted((a, b), key=len)
+    return any(larga[:i] + larga[i + 1:] == corta for i in range(len(larga)))
+
+
+def ot_parecida(ot: str, validas) -> str | None:
+    """La OT buena que seguramente quiso fichar (una cifra de diferencia), si es única."""
+    cand = sorted(v for v in validas if _distancia_1(ot, v))
+    return cand[0] if len(cand) == 1 else None
+
+
+def ot_corregida(ot: str, ordenes, *grupos) -> str | None:
+    """La OT que existe y que seguramente quiso fichar, si no hay duda.
+
+    Ceros que faltan («6981» → 006981), una cifra de más al final o al
+    principio («0083472» → 008347) o una cifra cambiada, quitada o puesta: en
+    este último caso se busca entre las OT que ya ha fichado él y, si no, entre
+    las que se fichan estos días, y solo si sale una.
+    """
+    ot = (ot or "").strip()
+    if not ot.isdigit():
+        return None
+    if 4 <= len(ot) < 6 and ot.zfill(6) in ordenes:
+        return ot.zfill(6)
+    for grupo in grupos:
+        if len(ot) == 7:
+            cortas = {x for x in (ot[:6], ot[1:]) if x in ordenes and x in grupo}
+            if len(cortas) == 1:
+                return cortas.pop()
+        buena = ot_parecida(ot, [v for v in grupo if v in ordenes])
+        if buena:
+            return buena
+    return None
+
+
+def _orden(fs: list[Fichaje]) -> list[Fichaje]:
+    return sorted(fs, key=lambda f: (f.hora, f.segundos, not f.fin))
+
+
+def _pendientes(fs: list[Fichaje]) -> list[dict]:
+    """Incidencias que se pueden arreglar con lo que fichó después (no la última OT
+    abierta del día: esa la cierra `cerrar_ultima`)."""
+    orden = _orden(fs)
+    out = []
+    for i in emparejar(fs)[1]:
+        if i["tipo"] == "sin_fin":
+            sg = max(f.segundos for f in fs if not f.fin and (f.ot, f.op) == (i["ot"], i["op"])
+                     and f.hora == i["hora"])
+            sig = [f for f in orden if (f.hora, f.segundos) > (i["hora"], sg)
+                   and (f.ot, f.op) != (i["ot"], i["op"])]
+            if not sig:
+                continue
+            i["sig"] = sig[0]
+        out.append(i)
+    return out
+
+
+def _arreglo(fs: list[Fichaje], i: dict, presencia: list[int], maquina: bool,
+             op_en_fin: bool = False) -> str | None:
+    """Aplica en `fs` el arreglo de una incidencia, como se hacía a mano. Devuelve
+    qué se ha hecho, o None si no hay arreglo seguro."""
+    que = f"OT {i['ot']} op. {i['op']}"
+    if i["tipo"] == "inicio_repetido":
+        x = next(f for f in fs if not f.fin and (f.ot, f.op) == (i["ot"], i["op"]) and f.hora == i["hora"])
+        if maquina:
+            # la máquina vuelve a arrancar la misma OT: la anterior paró antes
+            fs.append(Fichaje(x.hora, x.segundos - 1, True, x.ot, x.op))
+            return f"{que} vuelve a arrancar a las {hm(x.hora)}: se cierra la anterior justo antes"
+        fs.remove(x)
+        return f"{que} se abre otra vez a las {hm(x.hora)} sin cerrarla: se ignora ese inicio"
+    if i["tipo"] == "fin_sin_inicio":
+        fin = next(f for f in fs if f.fin and (f.ot, f.op) == (i["ot"], i["op"]) and f.hora == i["hora"])
+        misma = [k for k in i["abiertos"] if k[0] == i["ot"]]
+        parecida = [k for k in i["abiertos"] if _distancia_1(k[0], i["ot"])]
+        if not misma and len(i["abiertos"]) == 1 and parecida:
+            # abrió la 009151 y cerró la 009159: es la misma, mal tecleada en el fin
+            fin.ot, fin.op = parecida[0]
+            return (f"abrió la OT {parecida[0][0]} y cerró la {i['ot']} (una cifra de diferencia): "
+                    f"se toma la {parecida[0][0]}")
+        if misma:
+            ini = max((f for f in fs if not f.fin and (f.ot, f.op) == misma[0] and f.hora <= fin.hora),
+                      key=lambda f: (f.hora, f.segundos), default=None)
+            if ini is None:
+                return None
+            if op_en_fin:
+                fin.op = misma[0][1]
+                return (f"OT {i['ot']}: abierta con op. {misma[0][1]} y cerrada con op. {i['op']}: "
+                        f"se cierra con la {misma[0][1]}")
+            ini.op = i["op"]
+            return (f"OT {i['ot']}: abierta con op. {misma[0][1]} y cerrada con op. {i['op']}: "
+                    f"se toma la {i['op']}")
+        antes = [f for f in _orden(fs) if (f.hora, f.segundos) < (fin.hora, fin.segundos)]
+        if antes:
+            h, sg = antes[-1].hora, antes[-1].segundos + 1
+            por = "justo después del fichaje anterior"
+        elif presencia and min(presencia) < fin.hora:
+            h, sg, por = min(presencia), 0, ("cuando entró el taller" if maquina else "a la entrada del reloj")
+        else:
+            return None
+        if h == fin.hora:
+            sg = min(sg, fin.segundos - 1)
+        fs.append(Fichaje(h, sg, False, i["ot"], i["op"]))
+        return f"{que} cerrada a las {hm(fin.hora)} sin abrirla: se abre a las {hm(h)} ({por})"
+    g = i["sig"]   # sin_fin y después fichó otra cosa: se le olvidó cerrarla
+    fs.append(Fichaje(g.hora, g.segundos, True, i["ot"], i["op"]))
+    return (f"{que} abierta a las {hm(i['hora'])} sin cerrar; a las {hm(g.hora)} fichó "
+            f"la OT {g.ot}: se cierra entonces")
+
+
+def autocorregir(fichajes: list[Fichaje], presencia: list[int], maquina: bool, ordenes,
+                 ops_ok=None, propias=(), recientes=(), habitual: str | None = None
+                 ) -> tuple[list[Fichaje], list[str]]:
+    """Arregla los fichajes mal hechos de un operario en un día, como lo hacía
+    quien llevaba el volcado (contrastado con sus correcciones de 2026). No
+    toca SCPWIN: es una copia para el cálculo. Lo que no tiene un arreglo seguro
+    se queda como está y sale como problema.
+
+    `ops_ok`: operaciones que acepta el ERP (ids); `propias`/`recientes`: OT
+    que ha fichado él / que se fichan estos días; `habitual`: su operación más
+    frecuente.
+    """
+    fs = [Fichaje(f.hora, f.segundos, f.fin, f.ot, f.op) for f in fichajes]
+    hechos: list[str] = []
+
+    def apunta(txt):
+        if txt not in hechos:
+            hechos.append(txt)
+
+    if ordenes:
+        for f in fs:
+            if f.ot in ordenes:
+                continue
+            if f.op in ordenes:
+                # lo más común: la OT tecleada en la operación y la operación en la OT
+                vieja = f.ot.strip()
+                f.ot, f.op = f.op, (vieja.zfill(3)[-3:] if vieja.isdigit() else "")
+                apunta(f"OT y operación intercambiadas («{vieja or '—'}» y «{f.ot}»): OT {f.ot}"
+                       + (f" op. {f.op}" if f.op else ""))
+                continue
+            buena = ot_corregida(f.ot, ordenes, propias, recientes)
+            if buena:
+                apunta(f"OT «{f.ot}», que no existe: se toma la {buena}")
+                f.ot = buena
+    if ops_ok:
+        for f in fs:
+            if _op_id(f.op) in ops_ok:
+                continue
+            nueva = next((g.op for g in fs if g.ot == f.ot and _op_id(g.op) in ops_ok), None) or habitual
+            if nueva and _op_id(nueva) in ops_ok:
+                apunta(f"OT {f.ot} con operación «{f.op or '—'}», que no existe: se toma la {nueva}")
+                f.op = nueva
+    orden = _orden(fs)
+    if (len(orden) > 1 and orden[0].fin and presencia and not maquina
+            and orden[0].hora < min(presencia) - 30):
+        fs.remove(orden[0])
+        apunta(f"fin suelto de la OT {orden[0].ot} a las {hm(orden[0].hora)}, antes de entrar: se ignora")
+    saltar = set()
+    for _ in range(4 * len(fs) + 10):
+        pend = [i for i in _pendientes(fs) if (i["tipo"], i["ot"], i["op"], i["hora"]) not in saltar]
+        if not pend:
+            break
+        i, antes = pend[0], len(_pendientes(fs))
+        arreglado = False
+        # Con la misma OT y otra operación, mejor ponerle al inicio la del fin;
+        # si así no queda bien, al fin la del inicio.
+        for op_en_fin in ((False, True) if i["tipo"] == "fin_sin_inicio" else (False,)):
+            prueba = [Fichaje(f.hora, f.segundos, f.fin, f.ot, f.op) for f in fs]
+            hecho = _arreglo(prueba, dict(i), presencia, maquina, op_en_fin)
+            # solo si deja el día mejor: un arreglo no debe abrir otro problema
+            if hecho and len(_pendientes(prueba)) < antes:
+                fs, arreglado = prueba, True
+                apunta(hecho)
+                break
+        if not arreglado:
+            saltar.add((i["tipo"], i["ot"], i["op"], i["hora"]))
+    return fs, hechos
+
+
+def salidas_taller(datos: "DatosScpwin") -> dict:
+    """{fecha: [entrada, salida]} habituales del personal de producción según el
+    reloj (la mediana): a esa hora se cierran las máquinas que quedan abiertas."""
+    import statistics
+    ent, sal = defaultdict(list), defaultdict(list)
+    for (cod, f), pres in datos.presencia.items():
+        if (datos.personas.get(cod, {}).get("produccion") and len(pres) >= 2
+                and len(pres) % 2 == 0 and not es_maquina(pres)):
+            ent[f].append(min(pres))
+            sal[f].append(max(pres))
+    return {f: [int(statistics.median(ent[f])), int(statistics.median(sal[f]))] for f in sal}
 
 
 # ── Lectura de SCPWIN ─────────────────────────────────────────────────────────
@@ -372,6 +659,9 @@ class DatosScpwin:
     descarga: datetime | None
     festivos: set = field(default_factory=set)      # claves de horario «Festivos»
     agenda: dict = field(default_factory=dict)      # {codigo: [(desde, hasta)]} ausencias
+    # Para adivinar una OT o una operación mal tecleadas: lo fichado los últimos meses.
+    recientes: dict = field(default_factory=dict)   # {codigo: {ot}} OT buenas que ha fichado
+    habitual: dict = field(default_factory=dict)    # {codigo: op} su operación más frecuente
 
     def clave(self, codigo: int, fecha: date) -> str:
         calen = self.personas.get(codigo, {}).get("calen")
@@ -413,23 +703,33 @@ def leer(carpeta: Path, desde: date, hasta: date) -> DatosScpwin:
     calendarios = {(r["Codigo"], r["Ano"]): _str_pascal(tc.blob(r["Dias"])) for r in tc.filas()
                    if r["Ano"] and desde.year <= r["Ano"] <= hasta.year}
     fichajes = defaultdict(list)
+    ots_de, ops_de = defaultdict(set), defaultdict(lambda: defaultdict(int))
+    antes = desde - timedelta(days=DIAS_RECIENTES)
     tp = t("MarcProd")
     for r in tp.filas():
         f = r["Fecha"]
-        if f and desde <= f <= hasta:
+        if not f or not antes <= f <= hasta:
+            continue
+        ots_de[r["Codigo"]].add(r["Orden"] or "")
+        ops_de[r["Codigo"]][r["Operacion"] or ""] += 1
+        if desde <= f:
             fichajes[(r["Codigo"], f)].append(Fichaje(r["Hora"] or 0, r["Segundos"] or 0,
                                                       r["IniFin"] == 1, r["Orden"] or "",
                                                       r["Operacion"] or ""))
-    presencia = defaultdict(list)
+    reloj = defaultdict(list)
     for r in t("Marcajes").filas():
         f = r["Fecha"]
         if f and desde <= f <= hasta:
-            presencia[(r["Codigo"], f)].append(r["Hora"] or 0)
+            reloj[(r["Codigo"], f)].append((r["Hora"] or 0) * 60 + (r["Segundos"] or 0))
+    presencia = {k: limpiar_reloj(v) for k, v in reloj.items()}
     ordenes = {r["Codigo"]: r["Nombre"] or r["Codigo"] for r in t("Ordenes").filas() if r["Codigo"]}
     operaciones = {r["Codigo"]: r["Nombre"] or r["Codigo"] for r in t("Operacio").filas() if r["Codigo"]}
     descarga = datetime.fromtimestamp(os.path.getmtime(tp.path))
+    recientes = {c: {ot for ot in v if ot in ordenes} for c, v in ots_de.items()}
+    habitual = {c: max((op for op in v if op in operaciones), key=v.get, default=None)
+                for c, v in ops_de.items()}
     return DatosScpwin(personas, horarios, calendarios, dict(fichajes), dict(presencia),
-                       ordenes, operaciones, descarga, festivos, dict(agenda))
+                       ordenes, operaciones, descarga, festivos, dict(agenda), recientes, habitual)
 
 
 # ── ERP (solo lectura) ────────────────────────────────────────────────────────
@@ -480,10 +780,27 @@ def _op_id(op: str) -> int | None:
 
 def calcular(datos: DatosScpwin, desde: date, hasta: date, erp: dict | None,
              cierre: dict | None = None) -> Resultado:
-    """`cierre` = {"lj": "17:00", "v": "13:30"} para cerrar solas las OT que
-    quedaron abiertas al final del día; None, para no tocar nada."""
-    res = Resultado(desde, hasta, descarga=datos.descarga, erp=erp is not None)
+    """Calcula las líneas del periodo.
+
+    Con `cierre` ({"lj": "17:00", "v": "13:30"}) va en automático, como lo
+    hacía a mano quien llevaba el volcado: arregla los fichajes mal hechos
+    (`autocorregir`), cierra la última OT abierta del día (`cerrar_ultima`) y
+    lo que aun así queda dudoso no va al TXT, pero solo ese trozo: el resto
+    del día sí va. Sin `cierre` no se toca nada y un día con un fichaje mal
+    hecho se queda entero fuera hasta corregirlo en SCPWIN.
+    """
+    auto = cierre is not None
+    res = Resultado(desde, hasta, descarga=datos.descarga, erp=erp is not None, automatico=auto)
     hoy = date.today()
+    ops_ok = erp["operaciones"] if erp else None
+    # OT que se fichan estos días: de ahí sale la que quiso teclear.
+    del_periodo = {f.ot for fs in datos.fichajes.values() for f in fs if f.ot in datos.ordenes}
+    validas_de = defaultdict(set)
+    for (cod, _f), fs in datos.fichajes.items():
+        validas_de[cod].update(f.ot for f in fs if f.ot in datos.ordenes)
+    for cod, ots in datos.recientes.items():
+        validas_de[cod].update(ots)
+    taller = salidas_taller(datos) if auto else {}
     for (codigo, fecha), fichajes in sorted(datos.fichajes.items(), key=lambda x: (x[0][1], x[0][0])):
         if not desde <= fecha <= hasta:
             continue
@@ -494,31 +811,67 @@ def calcular(datos: DatosScpwin, desde: date, hasta: date, erp: dict | None,
         presencia = datos.presencia.get((codigo, fecha), [])
         franjas = datos.franjas(codigo, fecha)
         ausente = datos.ausente(codigo, fecha)
-        cerradas = []
-        if cierre and not ausente:
-            fijo = None if datos.festivo(codigo, fecha) else hora_cierre(fecha, cierre)
-            fichajes, cerradas = cerrar_ultima(fichajes, presencia, fijo)
-        for c in cerradas:
-            res.automaticos.append(Problema(
-                codigo, fecha, "Cerrada sola",
-                f"OT {c['ot']} op. {c['op']} abierta a las {hm(c['ini'])} sin cerrar",
-                f"cerrada a las {hm(c['fin'])} ({c['motivo']}); si no fue así, corregir en SCPWIN",
-                AVISO, nombre, cierre=c))
+        maquina = es_maquina(presencia)
+        problemas: list[Problema] = []
+        if auto:
+            # a una máquina le vale como reloj la entrada y la salida del taller
+            reloj = taller.get(fecha, []) if maquina else presencia
+            fichajes, arreglos = autocorregir(
+                fichajes, reloj, maquina, datos.ordenes, ops_ok, validas_de[codigo], del_periodo,
+                datos.habitual.get(codigo))
+            for a in arreglos:
+                res.automaticos.append(Problema(codigo, fecha, "Corregido solo", a,
+                                                "si no fue así, corregir en SCPWIN", AVISO, nombre))
+            if not ausente:
+                fijo = None if datos.festivo(codigo, fecha) else hora_cierre(fecha, cierre)
+                fichajes, cerradas = cerrar_ultima(fichajes, reloj, fijo, maquina)
+                for c in cerradas:
+                    res.automaticos.append(Problema(
+                        codigo, fecha, "Cerrada sola",
+                        f"OT {c['ot']} op. {c['op']} abierta a las {hm(c['ini'])} sin cerrar",
+                        f"cerrada a las {hm(c['fin'])} ({c['motivo']}); si no fue así, corregir en SCPWIN",
+                        AVISO, nombre, cierre=c))
         trabajos, incid = emparejar(fichajes)
-        problemas = problemas_dia(codigo, fecha, incid, presencia, franjas, fichajes)
+        # Lo que queda mal: en automático solo se deja fuera ese trozo. Un inicio o
+        # un fin sin pareja ya no da línea; un inicio repetido deja dudosa la que
+        # lo contiene, y una OT o una operación que no existen, las suyas.
+        dudosos = set()
+        repetidos = [(i["ot"], i["op"], i["hora"]) for i in incid if i["tipo"] == "inicio_repetido"]
+        grav = TROZO if auto else AVISO
+        for p in problemas_dia(codigo, fecha, incid, presencia, franjas, fichajes):
+            p.gravedad = grav
+            problemas.append(p)
+        if datos.ordenes:
+            for ot in sorted({f.ot for f in fichajes if f.ot not in datos.ordenes}):
+                buena = ot_parecida(ot, validas_de[codigo])
+                dudosos |= {(f.ot, f.op) for f in fichajes if f.ot == ot}
+                problemas.append(Problema(
+                    codigo, fecha, "OT que no existe",
+                    f"fichó la OT «{ot}», que no está en las órdenes de SCPWIN (número mal tecleado)",
+                    f"¿era la {buena}? Corregir el número de OT en SCPWIN" if buena
+                    else "corregir el número de OT en SCPWIN (o borrar el fichaje si sobra)", grav))
+        for a, b in solapes(trabajos):
+            problemas.append(Problema(
+                codigo, fecha, "Dos OT a la vez",
+                f"OT {a[0]} op. {a[1]} ({hm(a[2])}–{hm(a[3])}) y OT {b[0]} op. {b[1]} "
+                f"({hm(b[2])}–{hm(b[3])}) abiertas a la vez: el tiempo se reparte entre las dos",
+                f"si no fue así, cerrar la primera a las {hm(b[2])}, cuando abrió la segunda; "
+                "si trabajó en las dos a la vez, se deja (va al TXT igual)", REVISAR))
         if ausente:
             problemas.append(Problema(codigo, fecha, "Ficha estando ausente",
                                       "tiene fichajes de OT un día con ausencia en la agenda de SCPWIN "
                                       "(vacaciones, baja…)",
-                                      "comprobar el operario y la fecha; si trabajó, quitar la ausencia"))
+                                      "comprobar el operario y la fecha; si trabajó, quitar la ausencia",
+                                      REVISAR if auto else AVISO))
         if fecha > hoy:
             problemas.append(Problema(codigo, fecha, "Fecha futura", "fichajes con fecha posterior a hoy",
                                       "corregir la fecha en SCPWIN", BLOQUEA))
         for ot, op in sorted({(f.ot, f.op) for f in fichajes}):
             if erp and _op_id(op) not in erp["operaciones"]:
+                dudosos.add((ot, op))
                 problemas.append(Problema(codigo, fecha, "Operación desconocida",
                                           f"OT {ot} con operación «{op}», que el ERP no tiene",
-                                          "poner la operación buena (001–013)", BLOQUEA))
+                                          "poner la operación buena (001–013)", TROZO if auto else BLOQUEA))
         if erp and codigo not in erp["personal"]:
             problemas.append(Problema(codigo, fecha, "Operario no está en el ERP",
                                       f"el código {codigo} no existe en el personal del ERP",
@@ -526,12 +879,17 @@ def calcular(datos: DatosScpwin, desde: date, hasta: date, erp: dict | None,
         for p in problemas:
             p.nombre = nombre
         res.problemas.extend(problemas)
+        if auto:
+            trabajos = [t for t in trabajos if (t[0], t[1]) not in dudosos
+                        and not any((t[0], t[1]) == (o, p) and t[2] <= h <= t[3] for o, p, h in repetidos)]
         lineas = [Tramo(codigo, fecha, nombre=nombre, **t) for t in tramos_dia(trabajos, presencia, franjas)]
         res.tramos.extend(lineas)
         if erp and (codigo, fecha) in erp["por_dia"]:
             res.ya_en_erp.add((codigo, fecha))
+            importado = erp["por_dia"][(codigo, fecha)]
+            res.erp_tramos[(codigo, fecha)] = [(a, b) for a, b, _ot, _op in importado]
             ahora = {(t.ini, t.fin, t.ot, _op_id(t.op)) for t in lineas}
-            if ahora != erp["por_dia"][(codigo, fecha)]:
+            if not importado <= ahora:
                 res.cambiados.append((codigo, nombre, fecha))
     # Lo que ya está en el ERP no se vuelve a exportar: sus problemas sobran.
     res.problemas = [p for p in res.problemas if (p.codigo, p.fecha) not in res.ya_en_erp]
@@ -601,8 +959,8 @@ def guardar(res: Resultado, datos: DatosScpwin, carpeta: Path) -> dict:
 
 def filas_cierres(res: Resultado, datos: DatosScpwin) -> list[dict]:
     filas = []
-    for p in sorted(res.automaticos, key=lambda p: (p.fecha, p.nombre)):
-        c = p.cierre or {}
+    for p in sorted((p for p in res.automaticos if p.cierre), key=lambda p: (p.fecha, p.nombre)):
+        c = p.cierre
         filas.append({
             "Fecha": p.fecha.strftime("%d-%m-%Y"), "Código": p.codigo, "Operario": p.nombre,
             "OT": c.get("ot", ""),

@@ -73,6 +73,20 @@ t = s.tramos_dia([("999001", "002", m("12:52"), m("17:53"))], pres, GENERAL)
 ok([(x["ini"], x["fin"]) for x in t] == [(m("12:52"), m("13:46")), (m("14:45"), m("17:53"))],
    "la salida a comer del reloj parte el tramo en dos")
 
+ok(s.limpiar_reloj([7 * 3600 + 21 * 60, 13 * 3600 + 46 * 60, 14 * 3600 + 45 * 60 + 7,
+                    14 * 3600 + 45 * 60 + 9, 17 * 3600 + 5 * 60]) == [m("07:21"), m("13:46"), m("14:45"), m("17:05")],
+   "reloj: un toque doble (2 s) cuenta como un fichaje")
+t = s.tramos_dia([("999001", "002", m("09:00"), m("17:00"))], [m("07:00"), m("16:34")], GENERAL)
+ok(t[-1]["fin"] == m("16:34"), "tras la última salida del reloj no cuenta: la línea acaba a las 16:34")
+t = s.tramos_dia([("999001", "002", m("07:32"), m("15:48")), ("999001", "010", m("15:48"), m("16:48"))],
+                 [m("07:26"), m("13:45"), m("17:04")], GENERAL)
+ok([(x["ini"], x["fin"], x["op"]) for x in t] == [(m("07:32"), m("13:45"), "002"), (m("15:48"), m("16:48"), "010")],
+   f"sin entrada al volver de comer: cuenta desde el siguiente inicio de OT: {t}")
+t = s.tramos_dia([("999001", "002", m("12:00"), m("16:00"))], [m("07:00"), m("13:45"), m("14:45"), m("17:00")],
+                 GENERAL)
+ok([(x["ini"], x["fin"]) for x in t] == [(m("12:00"), m("13:45")), (m("14:45"), m("16:00"))],
+   "la comida fichada sigue partiendo el tramo")
+
 t = s.tramos_dia([("999001", "003", m("09:53"), m("10:21")), ("999002", "003", m("09:53"), m("10:21"))],
                  [], GENERAL)
 ok([(x["simultaneas"], x["total"]) for x in t] == [(2, 14), (2, 14)], "dos OT a la vez: mitad cada una")
@@ -120,8 +134,11 @@ _, hechos = s.cerrar_ultima(dia, [m("07:20"), m("11:12")], m("17:00"))
 ok(hechos[0]["fin"] == m("11:12"), "si redondear la deja antes del inicio, la salida exacta")
 _, hechos = s.cerrar_ultima(dia, [], m("17:00"))
 ok(hechos[0]["fin"] == m("17:00"), "sin reloj, a fin de jornada")
-_, hechos = s.cerrar_ultima(dia, [m("00:01"), m("23:59")], m("17:00"))
-ok(hechos[0]["fin"] == m("17:00"), "máquinas: su reloj de 00:01 a 23:59 no cuenta")
+ok(s.cerrar_ultima(dia, [m("00:01"), m("23:59")], m("17:00"))[1] == [],
+   "máquinas (reloj generado de 00:01 a 23:59): no se cierran solas")
+_, inc = s.emparejar(dia)
+p = s.problemas_dia(901, MARTES, inc, [m("00:01"), m("23:59")], GENERAL, dia)
+ok(p and "máquina" in p[0].propuesta, f"a la máquina se le pregunta la hora a la que paró: {p}")
 _, hechos = s.cerrar_ultima(dia, [m("07:00"), m("13:47")], None)
 ok(hechos[0]["fin"] == m("13:30"), "sábado o festivo con reloj: a su salida")
 ok(s.cerrar_ultima(dia, [], None)[1] == [], "sábado o festivo sin reloj: no se adivina")
@@ -141,7 +158,7 @@ def datos(fichajes):
                   902: {"nombre": "OPERARIO DOS", "calen": 1, "produccion": True},
                   903: {"nombre": "OFICINA", "calen": 1, "produccion": False}},
         horarios={"1": GENERAL}, calendarios={(1, 2026): ["1"] * 365}, fichajes=fichajes,
-        presencia={}, ordenes={"999001": "999001"}, operaciones={"002": "002 TORNO", "077": "077 RARA"},
+        presencia={}, ordenes={"999001": "999001", "999002": "999002"}, operaciones={"002": "002 TORNO", "077": "077 RARA"},
         descarga=None)
 
 
@@ -192,13 +209,106 @@ dd_fest = datos(fich)
 dd_fest.calendarios = {(1, 2026): ["1"] * 61 + ["6"] + ["1"] * 303}   # 3 de marzo, festivo
 dd_fest.festivos = {"6"}
 res_f = s.calcular(dd_fest, D1, D2, erp, CIERRE)
-ok(not res_f.automaticos and (902, D2) in res_f.dias_con_problemas, "festivo sin reloj: no se cierra solo")
+ok(not res_f.automaticos and any(p.codigo == 902 and p.gravedad == s.TROZO for p in res_f.problemas),
+   "festivo sin reloj: no se cierra solo, queda dudosa")
+ok([(t.ini, t.fin) for t in res_f.nuevos if t.codigo == 902] == [(m("08:00"), m("09:00"))],
+   "pero el resto de ese día sí va al TXT")
+
+ok(s.ot_parecida("9990012", {"999001", "999050"}) == "999001", "OT con una cifra de más: propone la buena")
+ok(s.ot_parecida("123456", {"999001"}) is None, "si no se parece a ninguna, no inventa")
+fich_ot = {(901, D1): [F("08:00", False, "999001"), F("10:00", True, "999001")],
+           (901, D2): [F("08:00", False, "9990012"), F("10:00", True, "9990012")]}
+res_ot = s.calcular(datos(fich_ot), D1, D2, erp)
+p = [x for x in res_ot.problemas if x.tipo == "OT que no existe"]
+ok(p and "999001" in p[0].propuesta and (901, D2) in res_ot.dias_con_problemas,
+   f"OT mal tecleada: no va al TXT y propone la buena: {p}")
+
+fich_sol = {(901, D2): [F("08:00", False, "999001"), F("09:00", False, "999002"),
+                        F("10:00", True, "999002"), F("12:00", True, "999001")]}
+res_sol = s.calcular(datos(fich_sol), D2, D2, erp)
+p = [x for x in res_sol.problemas if x.tipo == "Dos OT a la vez"]
+ok(p and p[0].gravedad == s.REVISAR and "09:00" in p[0].propuesta, f"dos OT a la vez: a revisar: {p}")
+ok(res_sol.nuevos and not res_sol.dias_con_problemas and not res_sol.por_corregir,
+   "lo que es solo «a revisar» sí va al TXT (SCPWIN lo exporta así)")
 
 dd_aus = datos(fich)
 dd_aus.agenda = {902: [(D2, D2)]}
 res_a = s.calcular(dd_aus, D1, D2, erp, CIERRE)
 ok(not res_a.automaticos and any(p.tipo == "Ficha estando ausente" for p in res_a.problemas),
    "fichajes en un día de vacaciones o baja: a revisar, sin cerrar nada")
+
+# ── Arreglos automáticos (como se hacían a mano) ──────────────────────────────
+ORD = {"999001": "", "999002": "", "999347": "", "999342": "", "006981": ""}
+ok(s.ot_corregida("6981", ORD) == "006981", "faltan los ceros de delante")
+ok(s.ot_corregida("9993472", ORD, {"999347"}) == "999347", "una cifra de más al final")
+ok(s.ot_corregida("999341", ORD, {"999347", "999342"}) is None, "si se parece a dos, no elige")
+ok(s.ot_corregida("999012", ORD, {"999002"}) == "999002", "una cifra cambiada, entre las suyas")
+ok(s.ot_corregida("001", ORD, set(ORD)) is None, "«001» no se parece a ninguna")
+
+
+def arregla(fs, pres=(), maquina=False, **kw):
+    return s.autocorregir(fs, list(pres), maquina, ORD, set(range(1, 14)), **kw)
+
+
+fs, hechos = arregla([F("08:00", False, "002", "999001"), F("10:00", True, "002", "999001")])
+ok([(f.ot, f.op) for f in fs] == [("999001", "002")] * 2 and "intercambiadas" in hechos[0],
+   f"OT y operación intercambiadas: se les da la vuelta: {hechos}")
+fs, hechos = arregla([F("08:00", False, "999001", "077"), F("10:00", True, "999001", "002")])
+ok(all(f.op == "002" for f in fs), f"operación que no existe: la del fin de esa OT: {hechos}")
+fs, hechos = arregla([F("08:00", False, "999001", "077"), F("10:00", True, "999001", "077")], habitual="006")
+ok(all(f.op == "006" for f in fs), "y si no hay otra, la que suele fichar")
+fs, hechos = arregla([F("08:00", False, "999001"), F("10:00", False, "999002"), F("12:00", True, "999002")])
+ok(not s.emparejar(fs)[1] and any(f.fin and f.ot == "999001" and f.hora == m("10:00") for f in fs),
+   f"abrió otra OT sin cerrar la primera: se cierra cuando abre la nueva: {hechos}")
+fs, hechos = arregla([F("08:00", False, "999001", "006"), F("10:00", True, "999001", "008")])
+ok(not s.emparejar(fs)[1] and all(f.op == "008" for f in fs),
+   f"misma OT abierta con una operación y cerrada con otra: la del fin: {hechos}")
+fs, hechos = arregla([F("08:00", False, "999001"), F("09:00", True, "999001"), F("11:00", True, "999002")])
+ok(not s.emparejar(fs)[1] and any(not f.fin and f.ot == "999002" and f.hora == m("09:00") for f in fs),
+   f"fin sin inicio: se abre justo después del fichaje anterior: {hechos}")
+fs, hechos = arregla([F("08:00", False, "999001"), F("09:00", False, "999001"), F("10:00", True, "999001")])
+ok(s.emparejar(fs)[0] == [("999001", "002", m("08:00"), m("10:00"))] and not s.emparejar(fs)[1],
+   "persona: un inicio repetido se ignora")
+fs, hechos = arregla([F("08:00", False, "999001"), F("09:00", False, "999001", seg=30),
+                      F("10:00", True, "999001")], maquina=True)
+ok([t[2:] for t in s.emparejar(fs)[0]] == [(m("08:00"), m("09:00")), (m("09:00"), m("10:00"))],
+   f"máquina que vuelve a arrancar la misma OT: la anterior se cierra justo antes: {hechos}")
+fs, hechos = arregla([F("01:00", True, "999002"), F("08:00", False, "999001"), F("10:00", True, "999001")],
+                     pres=[m("07:30"), m("17:00")])
+ok(len(fs) == 2 and not s.emparejar(fs)[1], f"un fin suelto de madrugada, antes de entrar, sobra: {hechos}")
+fs, hechos = arregla([F("08:00", False, "999001"), F("10:00", True, "999001")])
+ok(not hechos, "lo que está bien no se toca")
+
+dd_t = datos({})
+dd_t.presencia = {(901, D2): [m("06:55"), m("19:02")], (902, D2): [m("07:00"), m("19:05")],
+                  (903, D2): [m("08:00"), m("15:00")]}
+ok(s.salidas_taller(dd_t) == {D2: [m("06:57"), m("19:03")]}, "salida del taller: la mediana de producción")
+
+# Periodo en automático: máquina, trozo dudoso y lo ya importado
+MAQUINA = [m("00:01"), m("23:59")]
+dd_m = datos({(904, D2): [F("09:50", False, "999001")],
+              (901, D2): [F("08:00", False, "999001"), F("10:00", True, "999001"),
+                          F("10:00", False, "001", "006"), F("11:00", True, "001", "006")],
+              (902, D2): [F("07:30", False, "999002"), F("18:30", True, "999002")]})
+dd_m.personas[904] = {"nombre": "X MAQUINA", "calen": 1, "produccion": True}
+dd_m.presencia = {(904, D2): MAQUINA, (901, D2): [m("07:00"), m("19:00")], (902, D2): [m("07:10"), m("19:04")]}
+erp_m = dict(erp, personal={901, 902, 904})
+res_m = s.calcular(dd_m, D2, D2, erp_m, CIERRE)
+maq = [p for p in res_m.automaticos if p.codigo == 904]
+ok(maq and maq[0].cierre["fin"] == m("19:00") and "taller" in maq[0].cierre["motivo"],
+   f"la máquina se cierra cuando se va el taller (banco de horas: 19:00): {maq}")
+ok({(t.codigo, t.ot) for t in res_m.nuevos} == {(904, "999001"), (901, "999001"), (902, "999002")},
+   f"la OT «001» sin arreglo se queda fuera; el resto del día va: {[(t.codigo, t.ot) for t in res_m.nuevos]}")
+ok(any(p.tipo == "OT que no existe" and p.gravedad == s.TROZO for p in res_m.problemas),
+   "y sale en la lista de dudosos")
+
+erp_ya = dict(erp_m, por_dia={(901, D2): {(m("08:00"), m("10:00"), "999001", 2)}})
+dd_m.fichajes[(901, D2)][2:] = [F("10:00", False, "999002", "006"), F("11:00", True, "999002", "006")]
+res_ya = s.calcular(dd_m, D2, D2, erp_ya, CIERRE)
+ok([(t.ini, t.ot) for t in res_ya.nuevos if t.codigo == 901] == [(m("10:00"), "999002")],
+   "día ya importado: solo va el trozo que faltaba, nunca lo que ya está")
+ok(all(t.codigo != 901 for t in s.calcular(dd_m, D2, D2, erp_ya).nuevos),
+   "sin automático, un día importado no se toca")
 
 # ── Línea del TXT ─────────────────────────────────────────────────────────────
 t = s.Tramo(901, date(2026, 11, 12), m("09:33"), m("10:07"), 1, 34, 34, "999193", "007", "OPERARIO PRUEBA")

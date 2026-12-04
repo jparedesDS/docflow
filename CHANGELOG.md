@@ -20,6 +20,21 @@ los commits; aquí queda lo que cambió la forma de trabajar.
   manuales de 2025-2026: 73 % a la misma hora o a menos de 15 minutos.
   «Cierres para SCPWIN» los saca a Excel para ficharlos allí a mano y que
   SCPWIN y el ERP cuadren: SCPWIN no deja importar un fin de OT.
+  Verificado contra todo lo importado a mano en 2026 (deshaciendo sus
+  correcciones en SCPWIN): con los horarios de entonces, los días
+  sin cierre automático salen idénticos (98 %), y DocFlow pide corregir justo los
+  días que se corrigieron a mano. De ahí salieron cuatro reglas de SCPWIN: el reloj no
+  cuenta tras la última salida, un inicio de OT cuenta como vuelta de comer,
+  un doble toque del reloj es uno solo, y las máquinas no se cierran solas.
+  Avisa también de OT inexistentes y de dos OT abiertas a la vez.
+  En diciembre pasa a ser automático (cero intervención): DocFlow arregla en
+  su cálculo, sin tocar SCPWIN, lo que se corregía a mano —OT y
+  operación intercambiadas, OT mal tecleada, operación inexistente, OT
+  olvidada al abrir otra, fin sin inicio, inicio repetido— y cierra las
+  máquinas cuando se va el taller (mediana de la salida del reloj de
+  producción). Lo dudoso que queda (unos 17 trozos en 2026) no va al TXT,
+  solo ese trozo. Contra lo mandado a mano en 2026: 1.453 días idénticos
+  y 268 a menos de 15 minutos con las mismas OT; +76 h sobre 9.066 (0,8 %).
 - **Expediente de cliente** (fase 1, todavía sin pantalla): cuando un cliente
   retiene pagos «por la documentación», junta PO a PO lo que falta y de qué
   lado está, las facturas sin cobrar (últimos 3 años) y los avales vivos, lo
